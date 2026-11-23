@@ -5,10 +5,11 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { db, C } from '../db/index.js';
-import { asyncHandler, badRequest, notFound, unauthorized } from '../lib/errors.js';
+import { asyncHandler, badRequest, conflict, notFound, unauthorized } from '../lib/errors.js';
 import { nowIso } from '../lib/time.js';
 import { parse, z } from '../lib/validate.js';
-import { hashKey, requireDevice } from '../middleware/deviceAuth.js';
+import { hashKey, requireDevice, requireDeviceCached } from '../middleware/deviceAuth.js';
+import { pushLiveReading } from '../services/live.js';
 import { logDevice, logSystem } from '../services/activity.js';
 import { ingestReadings, recordHeartbeat } from '../services/ingest.js';
 import { acknowledgeValveCommand } from '../services/valves.js';
@@ -26,11 +27,27 @@ const activateSchema = z.object({
   firmwareVersion: z.string().trim().max(50).optional(),
 });
 
+// Codes being activated right now. A device on a slow link can time out and retry while
+// its first request is still running; without this both requests pass the "pending"
+// check and each issues a key, and the device ends up holding neither.
+const activating = new Set();
+
 router.post(
   '/activate',
   activateLimiter,
   asyncHandler(async (req, res) => {
     const data = parse(activateSchema, req.body);
+    if (activating.has(data.activationCode)) throw conflict('Activation already in progress for this code. Wait a moment and try again.');
+    activating.add(data.activationCode);
+    try {
+      await activate(data, res);
+    } finally {
+      activating.delete(data.activationCode);
+    }
+  }),
+);
+
+async function activate(data, res) {
     const { device, error } = await resolveActivationCode(data.activationCode, 'hardware');
     if (error || device.activationStatus !== 'pending') throw unauthorized(error === 'expired' ? 'Activation code has expired. Ask MCWD for a new one.' : 'Activation code is invalid or already used.');
     if (device.macAddress && data.macAddress && device.macAddress !== data.macAddress) {
@@ -61,6 +78,21 @@ router.post(
       sensors: sensors.map((s) => ({ id: s.id, sensorType: s.sensorType, sensorLocation: s.sensorLocation, sensitivity: s.sensitivity, calibrationFactor: s.calibrationFactor })),
       valveId: valves[0]?.id ?? null,
     });
+}
+
+const liveSchema = z.object({
+  sensorId: z.string().min(1).max(64).optional(), // which piezo the vibration value is from
+  vibrationLevel: z.number().min(0).max(1023).optional(),
+  flowRate: z.number().min(0).max(500).optional(),
+});
+
+// Live value every ~3 s → Realtime Database only (see pushLiveReading).
+router.post(
+  '/live',
+  requireDeviceCached,
+  asyncHandler(async (req, res) => {
+    await pushLiveReading(req.device.id, parse(liveSchema, req.body), req.device.activePiezoSensorId);
+    res.json({ ok: true });
   }),
 );
 

@@ -15,8 +15,20 @@ import { C } from '../db/collections.js';
 import { db } from '../db/index.js';
 import { adminDatabase } from '../lib/firebaseAdmin.js';
 import { connectionStatus } from './deviceStatus.js';
+import { primarySensor } from '../lib/sensors.js';
 
 const enabled = () => config.dbDriver === 'firestore' && process.env.LIVE_SYNC !== 'false';
+
+// RTDB key of a piezo's live entry: its code (Piezo-A) — Firebase keys can't contain . # $ [ ] /
+const piezoKey = (s) => String(s.sensorCode || s.id).replace(/[.#$[\]/]/g, '_');
+const piezoKeys = new Map(); // sensorId -> key, filled by syncLiveDevice / first lookup
+async function keyForSensor(sensorId) {
+  if (!piezoKeys.has(sensorId)) {
+    const s = await db.get(C.sensors, sensorId);
+    piezoKeys.set(sensorId, s ? piezoKey(s) : sensorId);
+  }
+  return piezoKeys.get(sensorId);
+}
 
 async function write(path, value) {
   if (!enabled()) return;
@@ -40,8 +52,16 @@ export async function syncLiveDevice(deviceId) {
     db.list(C.valves, { where: [['deviceId', '==', deviceId]] }),
     device.houseId ? db.get(C.houses, device.houseId) : null,
   ]);
-  const flow = sensors.find((s) => s.sensorType === 'flow');
-  const vib = sensors.find((s) => s.sensorType === 'vibration');
+  const flow = primarySensor(sensors, 'flow');
+  const vib = primarySensor(sensors, 'vibration', device.activePiezoSensorId);
+  // One entry per piezo, keyed by its code (live/devices/{id}/piezos/Piezo-A), so each
+  // piezo has its own storage and sensors never share a value.
+  const piezos = Object.fromEntries(
+    sensors
+      .filter((s) => s.sensorType === 'vibration')
+      .map((s) => [piezoKey(s), { sensorId: s.id, sensorCode: s.sensorCode ?? null, location: s.sensorLocation, active: s.id === vib?.id, level: s.lastVibrationLevel ?? null, readingAt: s.lastReadingAt ?? null }]),
+  );
+  for (const s of sensors) if (s.sensorType === 'vibration') piezoKeys.set(s.id, piezoKey(s));
   const valve = valves[0];
 
   // Missing values are null (never 0): "no data yet" is not "no flow".
@@ -55,6 +75,8 @@ export async function syncLiveDevice(deviceId) {
     isSimulated: Boolean(device.isSimulated),
     flowRate: flow?.lastFlowRate ?? null,
     flowReadingAt: flow?.lastReadingAt ?? null,
+    vibrationSensorId: vib?.id ?? null,
+    piezos,
     vibrationLevel: vib?.lastVibrationLevel ?? null,
     vibrationReadingAt: vib?.lastReadingAt ?? null,
     valve: valve
@@ -69,6 +91,35 @@ export async function syncLiveDevice(deviceId) {
       : null,
     updatedAt: new Date().toISOString(),
   });
+}
+
+// Fast path (every ~3 s from the ESP32): updates only the live fields in the Realtime
+// Database. Nothing is written to Firestore here; the device still sends its regular
+// /readings every 15 s for history, calibration and alerts.
+export async function pushLiveReading(deviceId, { sensorId, vibrationLevel, flowRate }, activePiezoSensorId = null) {
+  if (!enabled()) return;
+  // Live vibration for a piezo that isn't the active one is ignored (sensors never mix).
+  if (activePiezoSensorId && sensorId && sensorId !== activePiezoSensorId) vibrationLevel = null;
+  const at = new Date().toISOString();
+  const patch = { liveAt: at, updatedAt: at };
+  if (vibrationLevel != null) {
+    Object.assign(patch, { vibrationLevel, vibrationReadingAt: at, ...(sensorId && { vibrationSensorId: sensorId }) });
+    if (sensorId) {
+      const key = await keyForSensor(sensorId);
+      Object.assign(patch, { [`piezos/${key}/level`]: vibrationLevel, [`piezos/${key}/readingAt`]: at, [`piezos/${key}/sensorId`]: sensorId });
+    }
+  }
+  if (flowRate != null) Object.assign(patch, { flowRate, flowReadingAt: at });
+  try {
+    await adminDatabase().ref(`live/devices/${deviceId}`).update(patch);
+  } catch (err) {
+    console.error('[live] push failed', deviceId, err.message);
+  }
+}
+
+export async function readLiveDevice(deviceId) {
+  if (!enabled()) return null;
+  return (await adminDatabase().ref(`live/devices/${deviceId}`).get()).val();
 }
 
 export async function syncLiveAlert(alertId) {

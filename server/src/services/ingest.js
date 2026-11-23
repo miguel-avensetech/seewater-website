@@ -4,6 +4,7 @@ import { badRequest } from '../lib/errors.js';
 import { dayKey, nowIso } from '../lib/time.js';
 import { logDevice, logSystem } from './activity.js';
 import { getSettings } from './settings.js';
+import { primarySensor } from '../lib/sensors.js';
 import { classifyFlow, getThresholdProfile, getVibrationBaseline, vibrationLimit } from './thresholds.js';
 import { requestValveCommand } from './valves.js';
 import { notifyUser } from './notify.js';
@@ -114,8 +115,17 @@ async function raiseAlert({ sensor, device, alertType, severityLevel, descriptio
  * the baseline limit AND continuous water flow. Vibration without flow is
  * treated as environmental noise and only logged as a sensor event.
  */
-export async function ingestReadings(device, readings) {
-  if (!device.houseId) throw badRequest('Device is not assigned to a household yet.');
+export async function ingestReadings(device, allReadings) {
+  // Readings are stored even before a homeowner links the device (houseId null), so a
+  // powered unit reaches the database right away. Water usage, alerts and automatic
+  // shutoff need a household and start once the device is linked.
+  const housed = Boolean(device.houseId);
+  // Each piezo keeps its own data: vibration for a piezo that isn't the device's active
+  // one (e.g. sent in the seconds before the ESP32 picks up a sensor switch) is dropped.
+  const activePiezo = device.activePiezoSensorId ?? null;
+  const readings = allReadings.filter((r) => !(activePiezo && r.vibrationLevel != null && r.flowRate == null && r.sensorId !== activePiezo));
+  const ignored = allReadings.length - readings.length;
+  if (!readings.length) return { stored: 0, alerts: [], ignored };
   const settings = await getSettings();
   const source = sourceOf(device);
   const sensors = await db.list(C.sensors, { where: [['deviceId', '==', device.id]] });
@@ -129,7 +139,11 @@ export async function ingestReadings(device, readings) {
   for (const r of readings) {
     if (byId.get(r.sensorId).sensorType === 'flow' && r.flowRate != null) batchFlow = Math.max(batchFlow ?? 0, r.flowRate);
   }
-  const flowSensor = sensors.find((s) => s.sensorType === 'flow');
+  // The flow sensor can be on another ESP32 in the same house (main unit = flow + valve,
+  // piezo units = vibration only), so look for flow across the whole household.
+  const flowSensor =
+    sensors.find((s) => s.sensorType === 'flow') ??
+    (housed ? primarySensor((await db.list(C.sensors, { where: [['houseId', '==', device.houseId]] })).filter((s) => s.sensorType === 'flow'), 'flow') : null);
   const recentFlow =
     batchFlow ??
     (flowSensor?.lastReadingAt && Date.now() - Date.parse(flowSensor.lastReadingAt) < 2 * 60000 ? flowSensor.lastFlowRate : null);
@@ -142,8 +156,9 @@ export async function ingestReadings(device, readings) {
     const recordedAt = r.recordedAt ? new Date(r.recordedAt).toISOString() : nowIso();
     const { expireAt, ...doc } = await db.create(C.sensorReadings, {
       sensorId: sensor.id,
+      sensorCode: sensor.sensorCode ?? null, // e.g. "Piezo-A" — each piezo's readings are labelled
       deviceId: device.id,
-      houseId: device.houseId,
+      houseId: device.houseId ?? null,
       readingType: sensor.sensorType,
       flowRate: r.flowRate ?? null,
       vibrationLevel: r.vibrationLevel ?? null,
@@ -160,6 +175,8 @@ export async function ingestReadings(device, readings) {
       ...(r.flowRate != null && { lastFlowRate: r.flowRate }),
       ...(r.vibrationLevel != null && { lastVibrationLevel: r.vibrationLevel }),
     });
+
+    if (!housed) continue; // stored only; usage/alerts start once the device is linked
 
     if (sensor.sensorType === 'flow') {
       if (r.waterUsage != null) {
@@ -209,7 +226,8 @@ export async function ingestReadings(device, readings) {
             });
             alerts.push(alert);
             if (critical && settings.autoShutoffOnCriticalLeak) {
-              const valve = (await db.list(C.valves, { where: [['deviceId', '==', device.id]] }))[0];
+              // The valve can be on another unit of the same house (main unit).
+              const valve = (await db.list(C.valves, { where: [['deviceId', '==', device.id]] }))[0] ?? (await db.list(C.valves, { where: [['houseId', '==', device.houseId]] }))[0];
               if (valve && valve.commandStatus !== 'pending' && valve.status !== 'closed') {
                 await requestValveCommand({ valveId: valve.id, action: 'close', reason: `Automatic shutoff: alert ${alert.id}`, actorType: 'automatic', emergency: true });
               }
@@ -222,5 +240,5 @@ export async function ingestReadings(device, readings) {
 
   if (device.connectionStatus !== 'online') await recordHeartbeat(device, {});
   else await db.update(C.devices, device.id, { lastOnline: nowIso() });
-  return { stored: stored.length, alerts: alerts.map((a) => a.id) };
+  return { stored: stored.length, alerts: alerts.map((a) => a.id), ignored };
 }

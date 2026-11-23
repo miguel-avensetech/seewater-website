@@ -141,6 +141,7 @@ function BaselinePanel({ sensorId, onSaved }) {
                   <div className="flex flex-wrap items-center gap-2">
                     <p className="font-semibold text-ink">{measurement.samples} no-flow samples</p>
                     {measurement.excludedWhileFlowing > 0 && <span className="text-muted">({measurement.excludedWhileFlowing} excluded while water was flowing)</span>}
+                    {measurement.spikesExcluded > 0 && <span className="text-muted">({measurement.spikesExcluded} one-off spikes excluded)</span>}
                     {measurement.sources.includes('simulated') && <Badge tone="warn"><FlaskConical className="h-3 w-3" />Simulated readings</Badge>}
                   </div>
                   <dl className="tabular mt-2 grid grid-cols-3 gap-2 sm:grid-cols-5">

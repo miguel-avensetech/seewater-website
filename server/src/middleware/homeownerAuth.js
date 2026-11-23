@@ -29,7 +29,6 @@ export const requireHomeowner = asyncHandler(async (req, _res, next) => {
   const user = await db.get(C.users, payload.sub);
   if (!user || !user.passwordHash) throw unauthorized('Account not found.');
   if ((user.tokenVersion ?? 0) !== payload.ver) throw unauthorized('You were signed out. Please sign in again.');
-  if (!user.emailVerified) throw forbidden('Please verify your email address first.');
   if (user.status !== 'active') throw forbidden('This account has been deactivated. Please contact MCWD.');
 
   req.user = user;

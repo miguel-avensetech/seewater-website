@@ -8,6 +8,8 @@ const nextConfig = {
   // website/ also has a package.json (Firebase tooling); keep tracing scoped to this app.
   outputFileTracingRoot: import.meta.dirname,
   poweredByHeader: false,
+  // Vibration auto-calibrate can record live data for ~20 s; the default proxy timeout is 30 s.
+  experimental: { proxyTimeout: 60000 },
   async rewrites() {
     return [{ source: '/api/:path*', destination: `${API_URL}/api/:path*` }];
   },

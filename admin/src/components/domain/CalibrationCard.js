@@ -4,6 +4,7 @@ import { useEffect, useId, useState } from 'react';
 import { CheckCircle2, ChevronRight, CloudCheck, CloudUpload, Droplets, FlaskConical, Pencil, Plus, Radio, RotateCcw, Save, Sparkles, Trash2, TriangleAlert, X } from 'lucide-react';
 import { api } from '@/lib/api';
 import { useAuth } from '@/components/layout/AuthProvider';
+import { useLiveStatus } from '@/components/layout/LiveProvider';
 import { Badge, DataSourceBadge, StatusBadge } from '@/components/ui/Badge';
 import { Input } from '@/components/ui/Field';
 import { Button } from '@/components/ui/Button';
@@ -125,9 +126,12 @@ function Gauge({ value, peak, zones: allZones, unit, label, calibrated }) {
   );
 }
 
-function Section({ icon: Icon, title, subtitle, badge, actions, children }) {
+function Section({ icon: Icon, title, subtitle, badge, actions, children, accent }) {
   return (
-    <div className="flex flex-col gap-3 rounded-lg border border-line p-4">
+    <div
+      className="flex flex-col gap-3 rounded-lg border border-line p-4 transition-colors"
+      style={accent ? { borderColor: accent, borderWidth: 2, boxShadow: `0 0 0 3px ${accent}26` } : undefined}
+    >
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="flex items-center gap-2 text-sm font-semibold text-ink"><Icon className="h-4 w-4 shrink-0 text-ocean-600" aria-hidden /> {title}</div>
@@ -190,7 +194,36 @@ function RenameField({ sensor, onSaved, onDone }) {
   );
 }
 
-function PiezoSensor({ sensor, canEdit, onSaved, canRemove }) {
+// Live piezo value from the Realtime Database (/live/devices/{deviceId}), pushed by the
+// ESP32 every ~3 s — the same source the mobile app shows. The device streams one piezo,
+// so the value belongs only to the sensor that is reporting.
+function useLivePiezo(deviceId, reporting, sensorId) {
+  const { snapshot } = useLiveStatus();
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => tick((n) => n + 1), 3000);
+    return () => clearInterval(id);
+  }, []);
+  // This sensor's own live entry (/live/devices/{id}/piezos/Piezo-A) — never another sensor's.
+  const all = reporting ? snapshot.devices?.[deviceId]?.piezos ?? {} : {};
+  const p = Object.values(all).find((x) => x?.sensorId === sensorId) ?? all[sensorId] ?? null;
+  if (p?.level == null || !p.readingAt) return null;
+  const fresh = Date.now() - Date.parse(p.readingAt) < 15000;
+  return { level: p.level, at: p.readingAt, fresh };
+}
+
+// Green → yellow → red status of a piezo reading against its levels.
+// Yellow starts halfway between the normal level and the leak level.
+export function vibrationState(value, normal, leak) {
+  if (value == null || normal == null || leak == null || leak <= normal) return null;
+  if (value > leak) return { key: 'crit', label: 'Leak level', color: CHART.crit };
+  if (value > normal + (leak - normal) / 2) return { key: 'warn', label: 'Elevated', color: CHART.yellow };
+  return { key: 'ok', label: 'Normal', color: CHART.ok };
+}
+
+function PiezoSensor({ sensor, deviceId, unitName, reporting, onMakeActive, canEdit, onSaved, canRemove }) {
+  const live = useLivePiezo(deviceId, reporting, sensor.sensorId);
+  const activate = useSave(onSaved);
   const toast = useToast();
   const initial = { sensitivity: sensor.sensitivity, normal: sensor.baseline?.baselineValue ?? '', leak: sensor.limit ?? '' };
   const [v, setV] = useState(initial);
@@ -206,6 +239,7 @@ function PiezoSensor({ sensor, canEdit, onSaved, canRemove }) {
   const dirty = ['sensitivity', 'normal', 'leak'].some((k) => String(v[k]) !== String(initial[k]));
 
   async function autoCalibrate() {
+    setMeasured(null);
     const r = await auto.run([() => api(`/vibration/sensors/${sensor.sensorId}/measure`, { method: 'POST', body: { minutes: 60 } })]);
     if (!r) return;
     const normal = r.proposed.baselineValue;
@@ -244,13 +278,30 @@ function PiezoSensor({ sensor, canEdit, onSaved, canRemove }) {
   }
 
   const field = (key, apiKey) => ({ value: v[key], onChange: set(key), error: save.errors[key] ?? save.errors[apiKey], disabled: !canEdit || save.busy, type: 'number', step: 'any' });
+  const current = live?.fresh ? live.level : sensor.stats.now;
+  // Levels for the colours: the values being edited if valid, otherwise the saved ones,
+  // so a calibrated sensor always keeps its green / yellow / red.
+  const editedOk = num(v.normal) != null && num(v.leak) != null && num(v.leak) > num(v.normal);
+  const normalLvl = editedOk ? num(v.normal) : sensor.baseline?.baselineValue ?? null;
+  const leakLvl = editedOk ? num(v.leak) : sensor.limit ?? null;
+  const isCalibrated = normalLvl != null && leakLvl != null;
+  const state = vibrationState(current, normalLvl, leakLvl);
+  const title = sensor.sensorCode ? (sensor.location && sensor.location !== sensor.sensorCode ? `${sensor.sensorCode} · ${sensor.location}` : sensor.sensorCode) : sensor.location;
 
   return (
     <Section
+      accent={state?.color}
       icon={Radio}
-      title={renaming ? 'Rename sensor' : sensor.location}
-      subtitle={!renaming && `${calibratedText(sensor)}${sensor.lastReadingAt ? ` · last reading ${fmtRelative(sensor.lastReadingAt)}` : ''}`}
-      badge={!renaming && <StatusBadge map={CALIBRATION} value={sensor.calibrationStatus} />}
+      title={renaming ? 'Rename sensor' : title}
+      subtitle={!renaming && `${unitName ? `${unitName} · ` : ''}${calibratedText(sensor)}${sensor.lastReadingAt ? ` · last reading ${fmtRelative(sensor.lastReadingAt)}` : ''}`}
+      badge={
+        !renaming && (
+          <>
+            {reporting ? <Badge tone="ok">Active</Badge> : <Badge tone="neutral">Standby</Badge>}
+            <StatusBadge map={CALIBRATION} value={sensor.calibrationStatus} />
+          </>
+        )
+      }
       actions={
         canEdit &&
         !renaming && (
@@ -262,13 +313,33 @@ function PiezoSensor({ sensor, canEdit, onSaved, canRemove }) {
       }
     >
       {renaming && <RenameField sensor={sensor} onSaved={onSaved} onDone={() => setRenaming(false)} />}
+      {live && (
+        <div
+          className="flex items-center justify-between rounded-lg bg-ocean-50 px-3 py-2 text-xs"
+          style={state ? { backgroundColor: `${state.color}1f`, boxShadow: `inset 3px 0 0 ${state.color}` } : undefined}
+        >
+          <span className="flex items-center gap-2 font-medium text-ocean-700" style={state ? { color: state.color } : undefined}>
+            <span className={`h-2.5 w-2.5 rounded-full ${live.fresh ? 'animate-pulse' : 'bg-muted'}`} style={live.fresh ? { backgroundColor: state?.color ?? CHART.ok } : undefined} aria-hidden />
+            {live.fresh ? (state ? `${state.label} · live (every 3 s)` : 'Live from device (every 3 s) · set levels to see status') : 'Live data paused'}
+          </span>
+          <span className="tabular text-ink">
+            <strong className="text-base">{live.level}</strong> / 1023 · {new Date(live.at).toLocaleTimeString()}
+          </span>
+        </div>
+      )}
       <Gauge
-        label="Vibration, latest"
+        label={live?.fresh ? 'Vibration, live' : 'Vibration, latest'}
         unit="units"
-        value={sensor.stats.now}
+        value={current}
         peak={sensor.stats.peak}
-        zones={[[num(v.normal), CHART.ok], [num(v.leak), CHART.yellow], [null, CHART.crit]]}
-        calibrated={['calibrated', 'due'].includes(sensor.calibrationStatus)}
+        zones={[
+          [isCalibrated ? normalLvl + (leakLvl - normalLvl) / 2 : null, CHART.ok],
+          [leakLvl, CHART.yellow],
+          [null, CHART.crit],
+        ]}
+        // Piezo levels are checked on the server, not on the ESP32, so the dial keeps its
+        // colours whenever the sensor has levels (no need to wait for the device to ack).
+        calibrated={isCalibrated}
       />
       <div className="grid gap-3 sm:grid-cols-3">
         <Input label="Sensitivity" hint="0.1–10" {...field('sensitivity')} />
@@ -277,15 +348,26 @@ function PiezoSensor({ sensor, canEdit, onSaved, canRemove }) {
       </div>
       {measured ? (
         <InlineNotice tone="info" title="Measured from the device — review, then save">
-          {measured.samples} quiet readings in the last {measured.windowMinutes} minutes (average {measured.stats.mean}, highest {measured.stats.max}
-          {measured.excludedWhileFlowing ? `; ${measured.excludedWhileFlowing} taken while water was running were left out` : ''}).
+          {measured.source === 'live'
+            ? `Normal level detected from ${measured.samples} live readings over ${measured.windowSeconds} s`
+            : `${measured.samples} quiet readings in the last ${measured.windowMinutes} minutes`}{' '}
+          (average {measured.stats.mean}, lowest {measured.stats.min}, highest {measured.stats.max}
+          {measured.excludedWhileFlowing ? `; ${measured.excludedWhileFlowing} taken while water was running were left out` : ''}
+          {measured.spikesExcluded ? `; ${measured.spikesExcluded} one-off spike${measured.spikesExcluded > 1 ? 's' : ''} (pipe or sensor bumped) left out` : ''}).
         </InlineNotice>
+      ) : auto.busy ? (
+        <p className="text-xs text-ocean-700">Measuring the normal vibration level… keep taps off and don't touch the pipe or sensor (up to 25 s).</p>
       ) : !sensor.baseline ? (
         <p className="text-xs text-warn-700">No leak level yet. Turn off all taps, then use Auto-calibrate.</p>
       ) : null}
       {canEdit && (
         <div className="mt-auto flex flex-wrap gap-2 pt-1">
-          <Button size="sm" variant="secondary" icon={Sparkles} loading={auto.busy} onClick={autoCalibrate}>Auto-calibrate</Button>
+          {!reporting && (
+            <Button size="sm" variant="secondary" icon={Radio} loading={activate.busy} onClick={() => activate.run([onMakeActive], `${title} is now the active sensor. The device switches within ~15 s.`)}>
+              Make active
+            </Button>
+          )}
+          <Button size="sm" variant="secondary" icon={Sparkles} loading={auto.busy} disabled={!reporting} title={reporting ? undefined : 'Make this sensor active first'} onClick={autoCalibrate}>Auto-calibrate</Button>
           <Button size="sm" icon={Save} loading={save.busy} disabled={!dirty} onClick={submit}>Save</Button>
         </div>
       )}
@@ -305,26 +387,48 @@ function PiezoSensor({ sensor, canEdit, onSaved, canRemove }) {
   );
 }
 
-function AddPiezo({ deviceId, existing, onSaved }) {
+// Adds the next piezo (Sensor-A, Sensor-B, …). The new sensor becomes the device's
+// active piezo, so the ESP32 streams to it within ~15 s. Set sensors up one at a time:
+// attach → add → Auto-calibrate → Save, then the next one.
+function AddPiezo({ devices, piezos, existing, nextCode, onSaved }) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState('');
+  // Default to a unit that has no piezo yet (one piezo per ESP32), else the first unit.
+  const free = devices.find((d) => !piezos.some((p) => p.deviceId === d.id)) ?? devices[0];
+  const [deviceId, setDeviceId] = useState(free?.id);
   const save = useSave(onSaved);
   const taken = new Set(existing.map((n) => n.toLowerCase()));
 
   const submit = async (e) => {
     e.preventDefault();
-    if (name.trim().length < 2) return save.setErrors({ sensorLocation: 'Give it a name, e.g. Kitchen' });
-    const ok = await save.run([() => api(`/devices/${deviceId}/sensors`, { method: 'POST', body: { sensorType: 'vibration', sensorLocation: name.trim(), model: '' } })], `${name.trim()} piezo sensor added`);
+    const label = name.trim() ? `${nextCode} · ${name.trim()}` : nextCode;
+    const ok = await save.run(
+      [() => api(`/devices/${deviceId}/sensors`, { method: 'POST', body: { sensorType: 'vibration', sensorLocation: name.trim(), model: '' } })],
+      `${label} added and set as the active sensor. Wait ~15 s, then Auto-calibrate.`,
+    );
     if (ok) {
       setName('');
       setOpen(false);
     }
   };
 
-  if (!open) return <Button variant="secondary" className="w-full" icon={Plus} onClick={() => setOpen(true)}>Add piezo sensor</Button>;
+  if (!open) return <Button variant="secondary" className="w-full" icon={Plus} onClick={() => setOpen(true)}>Add piezo sensor ({nextCode})</Button>;
   return (
     <form onSubmit={submit} className="space-y-3 rounded-lg border border-dashed border-ocean-200 p-4">
-      <Input label="Where is it installed?" placeholder="e.g. Kitchen" value={name} onChange={(e) => setName(e.target.value)} error={save.errors.sensorLocation} maxLength={100} data-autofocus />
+      <p className="text-sm font-semibold text-ink">New sensor: <span className="text-ocean-700">{nextCode}</span></p>
+      {devices.length > 1 && (
+        <label className="block text-sm">
+          <span className="mb-1 block font-medium text-ink">On which unit (ESP32)?</span>
+          <select value={deviceId} onChange={(e) => setDeviceId(e.target.value)} className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-ink">
+            {devices.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.deviceName}{piezos.some((p) => p.deviceId === d.id) ? ' (already has a piezo)' : ''}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <Input label="Name (optional)" placeholder={`e.g. Main line — leave empty to use ${nextCode}`} value={name} onChange={(e) => setName(e.target.value)} error={save.errors.sensorLocation} maxLength={100} data-autofocus />
       <div className="flex flex-wrap gap-1.5">
         {ROOM_PRESETS.filter((p) => !taken.has(p.toLowerCase())).map((p) => (
           <button key={p} type="button" onClick={() => setName(p)} className="rounded-full border border-line px-2.5 py-1 text-xs text-ink-soft hover:border-ocean-200 hover:text-ocean-700">
@@ -332,7 +436,11 @@ function AddPiezo({ deviceId, existing, onSaved }) {
           </button>
         ))}
       </div>
-      <p className="text-xs text-muted">Wire the sensor to a free analog pin on the ESP32 first. The device receives the new sensor on its next check-in.</p>
+      <ol className="list-decimal space-y-0.5 pl-5 text-xs text-muted">
+        <li>Attach this piezo to the ESP32 (GPIO34).</li>
+        <li>Click <strong>Add sensor</strong> — {nextCode} becomes the active sensor and gets its own records.</li>
+        <li>Wait ~15 s until its card shows <em>Live</em>, keep taps off, click <strong>Auto-calibrate</strong>, then <strong>Save</strong>.</li>
+      </ol>
       <div className="flex justify-end gap-2">
         <Button variant="ghost" onClick={() => setOpen(false)} disabled={save.busy}>Cancel</Button>
         <Button type="submit" icon={Plus} loading={save.busy}>Add sensor</Button>
@@ -455,18 +563,48 @@ const SYNC = {
 export function CalibrationDetails({ row, hours, onSaved }) {
   const { canEdit } = useAuth();
   const { piezos, flow } = row;
+  // One entry per homeowner account: all of its units (ESP32s) and their sensors.
+  const devices = row.devices ?? [row.device];
+  // Each unit streams one piezo: its active piezo (chosen by the admin). Units without
+  // one fall back to their piezo that reported most recently.
+  const reporting = new Set(
+    devices.map((d) => {
+      const own = piezos.filter((p) => (p.deviceId ?? row.device.id) === d.id);
+      const chosen = own.find((p) => p.sensorId === d.activePiezoSensorId);
+      if (chosen || d.activePiezoSensorId) return chosen?.sensorId;
+      return own.reduce((best, p) => ((p.lastReadingAt ?? '') > (best?.lastReadingAt ?? '') ? p : best), null)?.sensorId;
+    }),
+  );
+  // Codes are unique across the household (all its ESP32s); the server works out the next one.
+  const nextCode = row.nextPiezoCode ?? (() => {
+    const used = new Set(piezos.map((p) => p.sensorCode));
+    for (let n = 0; ; n++) {
+      let label = '';
+      for (let k = n; k >= 0; k = Math.floor(k / 26) - 1) label = String.fromCharCode(65 + (k % 26)) + label;
+      if (!used.has(`Piezo-${label}`)) return `Piezo-${label}`;
+    }
+  })();
   const sync = SYNC[row.configSync] ?? SYNC.never;
 
   return (
     <div className="space-y-5">
       <div className="grid gap-4 text-[13px] md:grid-cols-2">
         <div className="space-y-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <StatusBadge map={CONNECTION} value={row.device.connectionStatus} />
-            {row.device.isSimulated && <DataSourceBadge state="simulated" />}
-            <span className="text-muted">Device <span className="font-mono text-ink">{row.deviceName}</span></span>
-          </div>
-          <p className="text-[11px] text-faint">Gauges: needle = latest reading · dot = peak in the last {hours} hours · grey until calibrated, then green normal, yellow warning, red alert.</p>
+          <p className="text-xs font-semibold uppercase tracking-wide text-muted">
+            {devices.length > 1 ? `${devices.length} units on this account` : 'Unit'}
+          </p>
+          {devices.map((d) => (
+            <div key={d.id} className="flex flex-wrap items-center gap-2">
+              <StatusBadge map={CONNECTION} value={d.connectionStatus} />
+              {d.isSimulated && <DataSourceBadge state="simulated" />}
+              <span className="font-mono text-ink">{d.deviceName}</span>
+              <span className="text-xs text-faint">
+                · {piezos.filter((p) => (p.deviceId ?? row.device.id) === d.id).map((p) => p.sensorCode ?? p.location).join(', ') || 'no piezo'}
+                {row.flowDeviceId === d.id ? ' · flow sensor' : ''}
+              </span>
+            </div>
+          ))}
+          <p className="text-[11px] text-faint">Gauges: needle = latest reading · dot = peak in the last {hours} hours · green normal, yellow elevated, red leak level once calibrated.</p>
         </div>
         <div className="rounded-lg border border-line p-3">
           <p className="flex items-center gap-1.5 font-semibold text-ink"><sync.icon className="h-4 w-4" aria-hidden /> <Badge tone={sync.tone}>{sync.label}</Badge></p>
@@ -474,29 +612,32 @@ export function CalibrationDetails({ row, hours, onSaved }) {
         </div>
       </div>
 
-      {/* One even grid: the main-line flow sensor first, then each piezo. */}
+      {/* One even grid: the main-line flow sensor first, then each piezo (from any unit). */}
       <div className="space-y-3">
         <p className="text-xs font-semibold uppercase tracking-wide text-muted">
           Sensors · main line {flow ? 1 : 0} · piezo {piezos.length}
         </p>
         <div className="grid gap-4 lg:grid-cols-2">
-          {flow ? (
-            <FlowSection flow={flow} canEdit={canEdit} onSaved={onSaved} />
-          ) : (
-            <p className="flex items-center justify-center rounded-lg border border-dashed border-line p-4 text-xs text-muted">No flow sensor on this device.</p>
-          )}
-          {piezos.map((p) => (
-            <PiezoSensor
-              key={p.sensorId}
-              sensor={p}
-              canEdit={canEdit}
-              canRemove={piezos.length > 1}
-              onSaved={onSaved}
-            />
-          ))}
-          {!piezos.length && <p className="flex items-center justify-center rounded-lg border border-dashed border-line p-4 text-xs text-muted">No piezo sensor on this device yet.</p>}
+          {flow ? <FlowSection flow={flow} canEdit={canEdit} onSaved={onSaved} /> : null}
+          {piezos.map((p) => {
+            const unitId = p.deviceId ?? row.device.id;
+            return (
+              <PiezoSensor
+                key={p.sensorId}
+                sensor={p}
+                deviceId={unitId}
+                unitName={devices.length > 1 ? p.deviceName : null}
+                reporting={reporting.has(p.sensorId)}
+                onMakeActive={() => api(`/devices/${unitId}/active-piezo`, { method: 'POST', body: { sensorId: p.sensorId } })}
+                canEdit={canEdit}
+                canRemove={piezos.length > 1}
+                onSaved={onSaved}
+              />
+            );
+          })}
+          {!piezos.length && <p className="flex items-center justify-center rounded-lg border border-dashed border-line p-4 text-xs text-muted">No piezo sensor on this account yet.</p>}
         </div>
-        {canEdit && <AddPiezo deviceId={row.device.id} existing={piezos.map((p) => p.location)} onSaved={onSaved} />}
+        {canEdit && <AddPiezo devices={devices} piezos={piezos} existing={piezos.map((p) => p.location)} nextCode={nextCode} onSaved={onSaved} />}
       </div>
       {!canEdit && <InlineNotice tone="info">Your account is read-only. Ask an administrator to change calibration.</InlineNotice>}
     </div>
@@ -507,7 +648,7 @@ export function CalibrationDetails({ row, hours, onSaved }) {
 export function CalibrationTitle({ row }) {
   return (
     <span className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-      <span>{row.ownerName ?? 'Household'}</span>
+      <span>{row.ownerName ?? `${row.deviceName} (not linked yet)`}</span>
       {row.issues.length ? (
         row.issues.map((i) => (
           <span key={i} className="inline-flex items-center gap-1 rounded-full bg-warn-50 px-2 py-0.5 text-xs font-medium text-warn-700">
@@ -550,7 +691,7 @@ export function CalibrationTile({ row, onSelect, selected }) {
     >
       <div className="flex w-full items-start justify-between gap-2">
         <div className="min-w-0">
-          <p className="truncate font-semibold text-ink">{row.ownerName ?? 'No homeowner yet'}</p>
+          <p className="truncate font-semibold text-ink">{row.ownerName ?? `${row.deviceName} · not linked yet`}</p>
           <p className="truncate text-xs text-muted">{row.address ?? row.houseName ?? row.deviceName}</p>
         </div>
         <ChevronRight className="mt-0.5 h-4 w-4 shrink-0 text-faint transition group-hover:translate-x-0.5 group-hover:text-ocean-600" aria-hidden />
@@ -565,7 +706,13 @@ export function CalibrationTile({ row, onSelect, selected }) {
         <TileRow icon={Droplets} label="Flow" value={flow ? fmtLevel(flow.stats.now, 'L/min') : 'No sensor'} tone={flowHigh && 'warn'} />
       </div>
       <div className="mt-auto flex w-full flex-wrap items-center gap-1.5">
-        <StatusBadge map={CONNECTION} value={row.device.connectionStatus} />
+        {(row.devices?.length ?? 1) > 1 ? (
+          <Badge tone={row.devices.every((d) => d.connectionStatus === 'online') ? 'ok' : 'neutral'} dot>
+            {row.devices.length} units · {row.devices.filter((d) => d.connectionStatus === 'online').length} online
+          </Badge>
+        ) : (
+          <StatusBadge map={CONNECTION} value={row.device.connectionStatus} />
+        )}
         {row.issues.length ? (
           <Badge tone="warn" dot>{row.issues.length === 1 ? row.issues[0] : `${row.issues.length} things to check`}</Badge>
         ) : (

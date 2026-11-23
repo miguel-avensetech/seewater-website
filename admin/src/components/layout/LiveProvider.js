@@ -30,7 +30,29 @@ export function LiveProvider({ children }) {
       unsubs = [];
       setConnected({});
     };
-    const bump = (...names) => setVersions((v) => Object.fromEntries([...Object.entries(v), ...names.map((n) => [n, (v[n] ?? 0) + 1])]));
+    const bumpNow = (...names) => setVersions((v) => Object.fromEntries([...Object.entries(v), ...names.map((n) => [n, (v[n] ?? 0) + 1])]));
+    // /live/devices changes every ~3 s while a device streams live readings. Pages
+    // reload from the API (Firestore) on a bump, so bumps are limited to one per 15 s
+    // per source (trailing call kept) to stay within the Firestore free-tier quota.
+    // Live values themselves are read from `snapshot` and update immediately.
+    const lastBump = {};
+    const pending = {};
+    const timers = [];
+    const bump = (...names) => {
+      const key = names.join(',');
+      const wait = (lastBump[key] ?? 0) + 15000 - Date.now();
+      if (wait <= 0) {
+        lastBump[key] = Date.now();
+        bumpNow(...names);
+      } else if (!pending[key]) {
+        pending[key] = true;
+        timers.push(setTimeout(() => {
+          pending[key] = false;
+          lastBump[key] = Date.now();
+          bumpNow(...names);
+        }, wait));
+      }
+    };
     const ok = (...names) => setConnected((c) => ({ ...c, ...Object.fromEntries(names.map((n) => [n, true])) }));
     const fail = (...names) => setConnected((c) => ({ ...c, ...Object.fromEntries(names.map((n) => [n, false])) }));
 
@@ -83,6 +105,7 @@ export function LiveProvider({ children }) {
     return () => {
       offAuth();
       stop();
+      timers.forEach(clearTimeout);
     };
   }, []);
 

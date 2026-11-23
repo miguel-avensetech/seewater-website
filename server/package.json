@@ -2,7 +2,7 @@
   "name": "seewater-server",
   "version": "1.0.0",
   "private": true,
-  "description": "SeeWater API — admin dashboard backend and IoT device ingestion",
+  "description": "SeeWater API \u2014 admin dashboard backend and IoT device ingestion",
   "type": "module",
   "main": "src/index.js",
   "scripts": {
@@ -16,7 +16,8 @@
     "sync-live": "node --env-file-if-exists=.env scripts/syncLive.js",
     "dev:emulator": "node --watch --env-file=.env.emulator src/index.js",
     "check-firebase": "node --env-file-if-exists=.env scripts/checkFirebase.js",
-    "healthcheck": "node --env-file-if-exists=.env scripts/healthcheck.js"
+    "healthcheck": "node --env-file-if-exists=.env scripts/healthcheck.js",
+    "assign-sensor-codes": "node --env-file-if-exists=.env scripts/assignSensorCodes.js"
   },
   "engines": {
     "node": ">=20.12"

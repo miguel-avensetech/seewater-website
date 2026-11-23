@@ -122,7 +122,7 @@ router.get(
       devices,
       readings: own
         .filter((r) => r.recordedAt >= windowStart)
-        .map(({ deviceId, readingType, flowRate, vibrationLevel, waterUsage, recordedAt, source }) => ({ deviceId, readingType, flowRate, vibrationLevel, waterUsage, recordedAt, source })),
+        .map(({ deviceId, sensorId, readingType, flowRate, vibrationLevel, waterUsage, recordedAt, source }) => ({ deviceId, sensorId, readingType, flowRate, vibrationLevel, waterUsage, recordedAt, source })),
       sources: [...new Set(own.map((r) => r.source))],
       hourlyToday: todays.length ? hourly.slice(0, new Date().getHours() + 1) : [],
       continuousFlowMinutes: online.length ? continuousFlowMinutes(own.filter((r) => r.readingType === 'flow' && online.includes(r.deviceId)), settings.leakMinFlowLpm) : null,

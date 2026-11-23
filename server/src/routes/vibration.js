@@ -8,6 +8,8 @@ import { logDevice, logSystem } from '../services/activity.js';
 import { loadLookups } from '../services/lookups.js';
 import { getSettings } from '../services/settings.js';
 import { vibrationLimit } from '../services/thresholds.js';
+import { readLiveDevice } from '../services/live.js';
+import { primarySensor, sensorLabel } from '../lib/sensors.js';
 
 const router = Router();
 
@@ -30,7 +32,8 @@ router.get(
       const baseline = byId.get(s.id) ?? null;
       return {
         sensorId: s.id,
-        sensorLocation: s.sensorLocation,
+        sensorCode: s.sensorCode ?? null,
+        sensorLocation: sensorLabel(s), // "Sensor-A · Main line"
         deviceId: s.deviceId,
         deviceName: lk.deviceName(s.deviceId),
         isSimulated: Boolean(lk.deviceById.get(s.deviceId)?.isSimulated),
@@ -60,7 +63,7 @@ router.get(
     const adminName = new Map(admins.map((a) => [a.id, a.fullName]));
     const own = readings.filter((r) => r.sensorId === sensor.id && r.vibrationLevel != null);
     res.json({
-      sensor: { ...sensor, deviceName: lk.deviceName(sensor.deviceId), ...lk.describeHouse(sensor.houseId) },
+      sensor: { ...sensor, sensorLocation: sensorLabel(sensor), deviceName: lk.deviceName(sensor.deviceId), ...lk.describeHouse(sensor.houseId) },
       baseline,
       limit: vibrationLimit(baseline),
       history: history
@@ -72,33 +75,101 @@ router.get(
   }),
 );
 
-const measureSchema = z.object({ minutes: z.coerce.number().int().min(5).max(1440).default(60) });
+const measureSchema = z.object({
+  minutes: z.coerce.number().int().min(5).max(1440).default(60),
+  // Seconds to record the live value (Realtime Database, every ~3 s) when there are
+  // not enough stored readings yet.
+  // Kept under 30 s: the admin site proxies /api through Next.js, which times out at 30 s.
+  liveSeconds: z.coerce.number().int().min(15).max(28).default(18),
+});
+
+const MIN_SAMPLES = 5;
+const MIN_RANGE = 5; // units (0–1023)
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Samples /live/devices/{deviceId}/vibrationLevel for `seconds`, keeping one value per
+// device update (the ESP32 pushes a new peak every ~3 s).
+async function sampleLive(deviceId, sensorId, seconds) {
+  const samples = [];
+  let lastAt = null;
+  const end = Date.now() + seconds * 1000;
+  while (Date.now() < end) {
+    const live = await readLiveDevice(deviceId);
+    if (live?.vibrationSensorId === sensorId && live.vibrationReadingAt && live.vibrationReadingAt !== lastAt && live.vibrationLevel != null) {
+      lastAt = live.vibrationReadingAt;
+      samples.push({ at: lastAt, level: live.vibrationLevel, flowRate: live.flowReadingAt && Date.now() - Date.parse(live.flowReadingAt) < 60000 ? live.flowRate : null });
+    }
+    await sleep(1000);
+  }
+  return samples;
+}
 
 /**
- * Records a background vibration measurement from stored readings.
- * Samples taken while water was flowing are excluded, so the baseline reflects
- * environmental vibration only (traffic, machinery, appliances). Nothing is
- * saved until the admin applies the proposed values.
+ * Measures the normal (background) vibration level of a piezo sensor.
+ * Uses stored readings from the last `minutes`; if there are fewer than 5, records
+ * the live value from the Realtime Database for `liveSeconds` instead. Samples taken
+ * while water was flowing and one-off spikes (pipe or sensor bumped) are excluded, so
+ * the baseline reflects environmental vibration only. Nothing is saved until the
+ * admin applies the proposed values.
  */
 router.post(
   '/sensors/:id/measure',
   requireRole('admin'),
   asyncHandler(async (req, res) => {
     const sensor = await vibrationSensor(req.params.id);
-    const { minutes } = parse(measureSchema, req.body);
+    const { minutes, liveSeconds } = parse(measureSchema, req.body);
     const settings = await getSettings();
     const since = new Date(Date.now() - minutes * 60000).toISOString();
-    const readings = (await db.list(C.sensorReadings, { where: [['recordedAt', '>=', since]] })).filter((r) => r.deviceId === sensor.deviceId);
+    // Flow can come from another ESP32 in the same house (the main unit), so use the
+    // whole household's readings to tell "quiet" vibration from vibration during water use.
+    const readings = (await db.list(C.sensorReadings, { where: [['recordedAt', '>=', since]] })).filter((r) => r.deviceId === sensor.deviceId || (sensor.houseId && r.houseId === sensor.houseId));
 
     const flowAt = readings.filter((r) => r.readingType === 'flow' && r.flowRate != null).map((r) => [Date.parse(r.recordedAt), r.flowRate]);
     const flowingNear = (t) => flowAt.some(([ft, f]) => Math.abs(ft - t) <= 60000 && f >= settings.leakMinFlowLpm);
     const vib = readings.filter((r) => r.sensorId === sensor.id && r.vibrationLevel != null);
-    const quiet = vib.filter((r) => !flowingNear(Date.parse(r.recordedAt)));
-    const values = quiet.map((r) => r.vibrationLevel).sort((a, b) => a - b);
+    let quiet = vib.filter((r) => !flowingNear(Date.parse(r.recordedAt))).map((r) => r.vibrationLevel);
+    let excludedWhileFlowing = vib.length - quiet.length;
+    let source = 'stored';
+    let windowLabel = { windowMinutes: minutes };
 
-    if (values.length < 5) {
-      throw badRequest(`Not enough no-flow vibration readings in the last ${minutes} minutes (found ${values.length}, need at least 5). Make sure the device is online and no water is running, then try again.`);
+    if (quiet.length < MIN_SAMPLES) {
+      // Not enough history: record live, but only if this piezo is the one the device
+      // is reporting (the live value belongs to the device's reporting piezo).
+      const [siblings, device] = await Promise.all([db.list(C.sensors, { where: [['deviceId', '==', sensor.deviceId]] }), db.get(C.devices, sensor.deviceId)]);
+      const reporting = primarySensor(siblings, 'vibration', device?.activePiezoSensorId);
+      const live = await readLiveDevice(sensor.deviceId);
+      // Only live values tagged with THIS sensor's id count, so sensors never mix.
+      const liveFresh = live?.vibrationSensorId === sensor.id && live?.vibrationReadingAt && Date.now() - Date.parse(live.vibrationReadingAt) < 15000;
+      if (reporting?.id !== sensor.id || !liveFresh) {
+        const hint = reporting && reporting.id !== sensor.id
+          ? ` ${sensorLabel(reporting)} is the active sensor. Click "Make active" on ${sensorLabel(sensor)}, wait ~15 s, then try again.`
+          : ' The device is not sending live vibration data for this sensor yet (it switches within ~15 s of being made active). Make sure it is powered and online, then try again.';
+        throw badRequest(`No vibration data from ${sensorLabel(sensor)} yet.${hint}`);
+      }
+      // Water use is measured by the house's flow sensor (usually on the main unit).
+      const houseFlow = sensor.houseId ? primarySensor((await db.list(C.sensors, { where: [['houseId', '==', sensor.houseId]] })).filter((x) => x.sensorType === 'flow'), 'flow') : null;
+      if (houseFlow?.lastReadingAt && Date.now() - Date.parse(houseFlow.lastReadingAt) < 2 * 60000 && (houseFlow.lastFlowRate ?? 0) >= settings.leakMinFlowLpm) {
+        throw badRequest(`Water is running (${houseFlow.lastFlowRate} L/min on ${sensorLabel(houseFlow)}). Turn off all taps, wait a minute, then try again.`);
+      }
+      const samples = await sampleLive(sensor.deviceId, sensor.id, liveSeconds);
+      const noFlow = samples.filter((x) => !(x.flowRate != null && x.flowRate >= settings.leakMinFlowLpm));
+      quiet = noFlow.map((x) => x.level);
+      excludedWhileFlowing = samples.length - noFlow.length;
+      source = 'live';
+      windowLabel = { windowMinutes: Math.round((liveSeconds / 60) * 10) / 10, windowSeconds: liveSeconds };
+      if (quiet.length < MIN_SAMPLES) {
+        throw badRequest(`Only ${quiet.length} live readings arrived in ${liveSeconds} s (need at least ${MIN_SAMPLES}). Check the device's Wi-Fi, then try again.`);
+      }
     }
+
+    // One-off spikes (someone bumping the pipe or the sensor) are not background
+    // vibration. Drop values far above the upper quartile (3 × IQR fence) so a single
+    // knock doesn't raise the baseline and hide real leaks.
+    const sorted = [...quiet].sort((a, b) => a - b);
+    const q = (p) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))];
+    const fence = q(0.75) + 3 * Math.max(q(0.75) - q(0.25), 1);
+    const values = sorted.filter((v) => v <= fence);
+    const spikesExcluded = sorted.length - values.length;
 
     const mean = values.reduce((s, v) => s + v, 0) / values.length;
     const std = Math.sqrt(values.reduce((s, v) => s + (v - mean) ** 2, 0) / values.length);
@@ -107,12 +178,16 @@ router.post(
 
     res.json({
       sensorId: sensor.id,
-      windowMinutes: minutes,
+      source,
+      ...windowLabel,
       samples: values.length,
-      excludedWhileFlowing: vib.length - quiet.length,
-      sources: [...new Set(quiet.map((r) => r.source))],
+      excludedWhileFlowing,
+      spikesExcluded,
+      sources: source === 'live' ? ['device'] : [...new Set(vib.map((r) => r.source))],
       stats: { mean: round(mean), stdDev: round(std), min: values[0], max: values.at(-1), p95 },
-      proposed: { baselineValue: round(mean), acceptableRange: round(Math.max(3 * std, p95 - mean, 1)) },
+      // The resting level of a piezo drifts by several units over minutes, which a short
+      // window can't see, so the allowed range is never below MIN_RANGE (or 15 % of the level).
+      proposed: { baselineValue: round(mean), acceptableRange: round(Math.max(3 * std, p95 - mean, MIN_RANGE, 0.15 * mean)) },
     });
   }),
 );

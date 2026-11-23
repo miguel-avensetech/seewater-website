@@ -50,9 +50,10 @@ const signupSchema = z.object({
 });
 
 /**
- * Sign-up. If MCWD already created a homeowner record with this email (Admin →
- * User Management), the app account is attached to that record once the email
- * is verified, so households and devices assigned by the admin carry over.
+ * Sign-up (no email verification: the account is ready immediately and the response
+ * is a signed-in session). If MCWD already created a homeowner record with this email
+ * (Admin → User Management), the app account is attached to that record, so households
+ * and devices assigned by the admin carry over.
  */
 router.post(
   '/signup',
@@ -60,7 +61,8 @@ router.post(
   asyncHandler(async (req, res) => {
     const data = parse(signupSchema, req.body);
     const [existing] = await db.list(C.users, { where: [['email', '==', data.email]], limit: 1 });
-    const pendingPasswordHash = await bcrypt.hash(data.password, 12);
+    const passwordHash = await bcrypt.hash(data.password, 12);
+    const verifiedFields = { passwordHash, pendingPasswordHash: null, emailVerified: true, emailVerifiedAt: nowIso(), verification: null };
 
     let user;
     if (existing) {
@@ -68,7 +70,7 @@ router.post(
       if (existing.status === 'inactive') throw forbidden('This account has been deactivated. Please contact MCWD.');
       // Admin-created record: keep MCWD's details, fill in anything missing.
       user = await db.update(C.users, existing.id, {
-        pendingPasswordHash,
+        ...verifiedFields,
         ...(!existing.phone && data.phone && { phone: data.phone }),
         ...(!existing.address && data.address && { address: data.address }),
       });
@@ -80,16 +82,14 @@ router.post(
         address: data.address,
         accountNumber: '',
         status: 'active',
-        emailVerified: false,
         registeredVia: 'mobile_app',
-        pendingPasswordHash,
+        ...verifiedFields,
         tokenVersion: 0,
         expoPushTokens: [],
         createdAt: nowIso(),
       });
     }
-    await issueVerification(user);
-    res.status(201).json({ email: user.email, verificationRequired: true, linkedToExistingRecord: Boolean(existing) });
+    res.status(201).json({ ...session(user), email: user.email, verificationRequired: false, linkedToExistingRecord: Boolean(existing) });
   }),
 );
 
@@ -153,12 +153,13 @@ router.post(
     const ok = await bcrypt.compare(data.password, user?.passwordHash || user?.pendingPasswordHash || DUMMY_HASH);
     if (!user || !ok) throw unauthorized('Incorrect email or password.');
     if (user.status !== 'active') throw forbidden('This account has been deactivated. Please contact MCWD.');
-    if (!user.emailVerified || !user.passwordHash) {
-      await issueVerification(user);
-      return res.status(403).json({ error: { message: 'Please verify your email. We sent you a new code.', code: 'EMAIL_NOT_VERIFIED', email: user.email } });
-    }
-    await db.update(C.users, user.id, { lastLoginAt: nowIso() });
-    res.json(session(user));
+    // Email verification is no longer required. Accounts that signed up before this
+    // change and never verified only have a pending password: activate it now.
+    const patch = { lastLoginAt: nowIso() };
+    if (!user.passwordHash && user.pendingPasswordHash) Object.assign(patch, { passwordHash: user.pendingPasswordHash, pendingPasswordHash: null, verification: null });
+    if (!user.emailVerified) Object.assign(patch, { emailVerified: true, emailVerifiedAt: nowIso() });
+    const updated = await db.update(C.users, user.id, patch);
+    res.json(session(updated));
   }),
 );
 

@@ -3,6 +3,7 @@
 
 import { db, C } from '../db/index.js';
 import { addDays, dayKey, startOfDay } from '../lib/time.js';
+import { primarySensor } from '../lib/sensors.js';
 import { dataState } from './dataState.js';
 import { withStatus } from './deviceStatus.js';
 import { getSettings } from './settings.js';
@@ -33,11 +34,33 @@ export async function deviceSnapshots(scope, settings) {
       const online = device.connectionStatus === 'online';
       const source = device.isSimulated ? 'simulated' : 'device';
       const own = sensors.filter((s) => s.deviceId === device.id);
-      const flow = own.find((s) => s.sensorType === 'flow');
-      const vib = own.find((s) => s.sensorType === 'vibration');
+      const flow = primarySensor(own, 'flow');
+      const vib = primarySensor(own, 'vibration', device.activePiezoSensorId);
       const profile = flow ? await getThresholdProfile(flow, settings) : null;
-      const baseline = vib ? await getVibrationBaseline(vib.id) : null;
-      const limit = vibrationLimit(baseline);
+      // Every piezo on the device, each with its own baseline (the app draws one graph per sensor).
+      const vibrations = await Promise.all(
+        own
+          .filter((s) => s.sensorType === 'vibration' && s.status !== 'inactive')
+          .sort((a, b) => (a.sensorCode ?? '~').localeCompare(b.sensorCode ?? '~') || (a.installedAt ?? '').localeCompare(b.installedAt ?? ''))
+          .map(async (s) => {
+            const b = await getVibrationBaseline(s.id);
+            const lim = vibrationLimit(b);
+            return {
+              sensorId: s.id,
+              sensorCode: s.sensorCode ?? null,
+              active: s.id === vib?.id,
+              location: s.sensorLocation,
+              model: s.model || null,
+              level: online ? s.lastVibrationLevel ?? null : null,
+              limit: lim,
+              normalLevel: b?.baselineValue ?? null,
+              baselineConfigured: Boolean(b),
+              abnormal: online && lim != null && s.lastVibrationLevel != null && s.lastVibrationLevel > lim,
+              lastReadingAt: s.lastReadingAt ?? null,
+            };
+          }),
+      );
+      const vibration = vib ? vibrations.find((v) => v.sensorId === vib.id) ?? null : null;
       const house = scope.houses.find((h) => h.id === device.houseId);
       const valve = valves.find((v) => v.deviceId === device.id) ?? null;
 
@@ -64,15 +87,9 @@ export async function deviceSnapshots(scope, settings) {
           criticalLevel: profile?.criticalLevel ?? null,
           dataState: online ? dataState(source, flow.lastReadingAt) : flow.lastReadingAt ? (source === 'simulated' ? 'simulated' : 'stored') : 'no_data',
         },
-        vibration: vib && {
-          sensorId: vib.id,
-          location: vib.sensorLocation,
-          level: online ? vib.lastVibrationLevel ?? null : null,
-          limit,
-          baselineConfigured: Boolean(baseline),
-          abnormal: online && limit != null && vib.lastVibrationLevel != null && vib.lastVibrationLevel > limit,
-          lastReadingAt: vib.lastReadingAt ?? null,
-        },
+        // `vibration` = the piezo reporting now (leak check); `vibrations` = all piezos.
+        vibration,
+        vibrations,
         valve: valve && {
           id: valve.id,
           status: valve.status,

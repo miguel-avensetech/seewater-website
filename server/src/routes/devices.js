@@ -1,4 +1,6 @@
 import { Router } from 'express';
+import { nextPiezoCodeFor, sensorLabel } from '../lib/sensors.js';
+import { forgetDevice } from '../middleware/deviceAuth.js';
 import { db, C } from '../db/index.js';
 import { asyncHandler, badRequest, conflict, notFound } from '../lib/errors.js';
 import { nowIso } from '../lib/time.js';
@@ -247,16 +249,60 @@ router.delete(
   }),
 );
 
+// Adding a piezo gives it the next code on this device (Sensor-A, Sensor-B, …) and makes
+// it the device's active piezo: the ESP32 picks that up from GET /commands within ~15 s
+// and from then on streams to this sensor only. Its readings, live value and
+// calibration are all stored under its own sensor id, so sensors never mix.
+const addSensorSchema = z.object({
+  sensorType: z.enum(['flow', 'vibration']),
+  sensorLocation: z.string().trim().max(100).optional().default(''),
+  model: z.string().trim().max(50).optional().default(''),
+});
+
 router.post(
   '/:id/sensors',
   requireRole('admin'),
   asyncHandler(async (req, res) => {
     const device = await db.get(C.devices, req.params.id);
     if (!device) throw notFound('Device');
-    const data = parse(sensorSchema, req.body);
-    const sensor = await db.create(C.sensors, { ...data, deviceId: device.id, houseId: device.houseId, status: 'active', calibrationStatus: 'not_calibrated', sensitivity: 1, calibrationFactor: data.sensorType === 'flow' ? 7.5 : 1, installedAt: nowIso() });
-    await logDevice({ deviceId: device.id, eventType: 'sensor_added', description: `${data.sensorType} sensor added at ${data.sensorLocation}`, status: 'info', source: 'system' });
+    const data = parse(addSensorSchema, req.body);
+    const sensorCode = data.sensorType === 'vibration' ? await nextPiezoCodeFor(db, C, device) : null;
+    const sensorLocation = data.sensorLocation.length >= 2 ? data.sensorLocation : sensorCode ?? 'Main line';
+    const sensor = await db.create(C.sensors, {
+      ...data,
+      sensorLocation,
+      ...(sensorCode && { sensorCode }),
+      deviceId: device.id,
+      houseId: device.houseId,
+      status: 'active',
+      calibrationStatus: 'not_calibrated',
+      sensitivity: 1,
+      calibrationFactor: data.sensorType === 'flow' ? 7.5 : 1,
+      installedAt: nowIso(),
+    });
+    if (data.sensorType === 'vibration') {
+      await db.update(C.devices, device.id, { activePiezoSensorId: sensor.id });
+      forgetDevice(device.id);
+    }
+    await logDevice({ deviceId: device.id, eventType: 'sensor_added', description: `${data.sensorType} sensor ${sensorLabel(sensor)} added${sensorCode ? ' and set as the active piezo' : ''}`, status: 'info', source: 'system' });
     res.status(201).json(sensor);
+  }),
+);
+
+// Chooses which piezo the ESP32 streams (one at a time).
+router.post(
+  '/:id/active-piezo',
+  requireRole('admin'),
+  asyncHandler(async (req, res) => {
+    const device = await db.get(C.devices, req.params.id);
+    if (!device) throw notFound('Device');
+    const { sensorId } = parse(z.object({ sensorId: z.string().min(1) }), req.body);
+    const sensor = await db.get(C.sensors, sensorId);
+    if (!sensor || sensor.deviceId !== device.id || sensor.sensorType !== 'vibration') throw notFound('Piezo sensor');
+    await db.update(C.devices, device.id, { activePiezoSensorId: sensor.id });
+    forgetDevice(device.id);
+    await logDevice({ deviceId: device.id, eventType: 'active_sensor_changed', description: `Active piezo set to ${sensorLabel(sensor)}`, status: 'info', source: 'system' });
+    res.json({ activePiezoSensorId: sensor.id });
   }),
 );
 
@@ -288,7 +334,12 @@ sensorsRouter.delete(
     await db.remove(C.sensors, sensor.id);
     await db.remove(C.thresholdProfiles, sensor.id);
     await db.remove(C.vibrationBaselines, sensor.id);
-    await logDevice({ deviceId: sensor.deviceId, eventType: 'sensor_removed', description: `${sensor.sensorType} sensor at ${sensor.sensorLocation} removed`, status: 'warning', source: 'system' });
+    const device = await db.get(C.devices, sensor.deviceId);
+    if (device?.activePiezoSensorId === sensor.id) {
+      await db.update(C.devices, device.id, { activePiezoSensorId: null });
+      forgetDevice(device.id);
+    }
+    await logDevice({ deviceId: sensor.deviceId, eventType: 'sensor_removed', description: `${sensor.sensorType} sensor ${sensorLabel(sensor)} removed`, status: 'warning', source: 'system' });
     res.status(204).end();
   }),
 );

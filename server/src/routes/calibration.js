@@ -10,6 +10,7 @@ import { loadLookups } from '../services/lookups.js';
 import { getSettings } from '../services/settings.js';
 import { getThresholdProfile, vibrationLimit } from '../services/thresholds.js';
 import { buildDeviceConfig } from '../services/deviceConfig.js';
+import { nextSensorCode } from '../lib/sensors.js';
 
 const router = Router();
 
@@ -110,6 +111,8 @@ function readingStats(readings, field, current) {
 
 const sensorFields = (s, device, configSync) => ({
   sensorId: s.id,
+  sensorCode: s.sensorCode ?? null,
+  active: s.sensorType === 'vibration' && device?.activePiezoSensorId === s.id,
   location: s.sensorLocation,
   model: s.model ?? '',
   sensitivity: s.sensitivity ?? 1,
@@ -149,17 +152,20 @@ router.get(
       getSettings(),
     ]);
     const sensorsByDevice = Map.groupBy(sensors, (s) => s.deviceId);
+    // Next free piezo code per household (codes are unique across all its devices).
+    const piezoCodesByHouse = Map.groupBy(sensors.filter((s) => s.sensorType === 'vibration' && s.houseId), (s) => s.houseId);
     const readingsBySensor = Map.groupBy(readings, (r) => r.sensorId);
     const baselineById = new Map(baselines.map((b) => [b.id, b]));
 
-    const all = await Promise.all(
+    const units = await Promise.all(
       lk.devices
-        .filter((d) => d.houseId)
+        // Unassigned units are listed too, so a piezo can be calibrated as soon as its
+        // ESP32 is powered, before a homeowner links it.
         .map(async (device) => {
           const own = sensorsByDevice.get(device.id) ?? [];
           const flow = own.find((s) => s.sensorType === 'flow');
           const profile = flow ? await getThresholdProfile(flow, settings) : null;
-          const config = buildDeviceConfig(own);
+          const config = buildDeviceConfig(own, device);
           // synced: device reported this version · pending: it hasn't yet · never: no device has reported any version
           const configSync = device.appliedConfigVersion === config.version ? 'synced' : device.appliedConfigVersion ? 'pending' : 'never';
           const row = {
@@ -167,14 +173,20 @@ router.get(
             houseId: device.houseId,
             ...lk.describeHouse(device.houseId),
             deviceName: device.deviceName,
-            device: { id: device.id, deviceName: device.deviceName, connectionStatus: device.connectionStatus, isSimulated: Boolean(device.isSimulated) },
+            device: { id: device.id, deviceName: device.deviceName, connectionStatus: device.connectionStatus, isSimulated: Boolean(device.isSimulated), activePiezoSensorId: device.activePiezoSensorId ?? null },
+            nextPiezoCode: nextSensorCode((piezoCodesByHouse.get(device.houseId) ?? []).map((s) => s.sensorCode)),
             piezos: own
               .filter((s) => s.sensorType === 'vibration')
-              .sort((a, b) => (a.installedAt ?? '').localeCompare(b.installedAt ?? ''))
+              .sort((a, b) => (a.sensorCode ?? '~').localeCompare(b.sensorCode ?? '~') || (a.installedAt ?? '').localeCompare(b.installedAt ?? ''))
               .map((vib) => {
                 const baseline = baselineById.get(vib.id) ?? null;
                 return {
                   ...sensorFields(vib, device, configSync),
+                  // Which unit (ESP32) this piezo belongs to — calibration, live values and
+                  // "Make active" always go to this unit only.
+                  deviceId: device.id,
+                  deviceName: device.deviceName,
+                  deviceConnection: device.connectionStatus,
                   baseline: baseline && { baselineValue: baseline.baselineValue, acceptableRange: baseline.acceptableRange, detectionThreshold: baseline.detectionThreshold ?? null, environment: baseline.environment },
                   limit: vibrationLimit(baseline),
                   stats: readingStats(readingsBySensor.get(vib.id) ?? [], 'vibrationLevel', vib.lastVibrationLevel),
@@ -188,9 +200,30 @@ router.get(
             configSync,
             configAppliedAt: device.configAppliedAt ?? null,
           };
-          return { ...row, issues: householdIssues(row) };
+          const issues = householdIssues(row);
+          return { ...row, issues };
         }),
     );
+
+    // One entry per homeowner account / house: all of its units (ESP32s) and their
+    // sensors together. Units not linked to anyone yet stay one entry each.
+    const SYNC_RANK = { synced: 0, pending: 1, never: 2 };
+    const groups = Map.groupBy(units, (u) => u.houseId ?? `device:${u.id}`);
+    const all = [...groups.values()].map((list) => {
+      const first = list[0];
+      const many = list.length > 1;
+      return {
+        ...first,
+        id: first.houseId ?? first.id,
+        deviceName: list.map((u) => u.deviceName).join(', '),
+        devices: list.map((u) => ({ ...u.device, configSync: u.configSync, configAppliedAt: u.configAppliedAt })),
+        piezos: list.flatMap((u) => u.piezos).sort((a, b) => (a.sensorCode ?? '~').localeCompare(b.sensorCode ?? '~')),
+        flow: list.find((u) => u.flow)?.flow ?? null,
+        flowDeviceId: list.find((u) => u.flow)?.device.id ?? null,
+        configSync: list.map((u) => u.configSync).sort((a, b) => SYNC_RANK[b] - SYNC_RANK[a])[0],
+        issues: [...new Set(list.flatMap((u) => (many ? u.issues.map((i) => (i === 'No device detected' ? `${u.deviceName}: not connected` : i)) : u.issues)))],
+      };
+    });
     const rows = q.status ? all.filter((r) => (q.status === 'attention' ? r.issues.length > 0 : !r.issues.length)) : all;
     res.json({
       ...paginate(rows, {

@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { requireHomeowner } from '../../middleware/homeownerAuth.js';
 import authRoutes from './auth.js';
 import dataRoutes from './data.js';
+import liveRoutes from './live.js';
 
 // Homeowner mobile app API. Bearer-token auth only (no cookies), so permissive
 // CORS here cannot be abused for cross-site requests with ambient credentials.
@@ -16,6 +17,7 @@ router.use((req, res, next) => {
 });
 
 router.use('/auth', authRoutes);
+router.use(liveRoutes); // GET /live, before the full per-request ownership lookup
 router.use(requireHomeowner, dataRoutes);
 
 export default router;
