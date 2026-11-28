@@ -9,6 +9,8 @@ import { logSystem, logUserManagement } from '../services/activity.js';
 import { withStatus } from '../services/deviceStatus.js';
 import { loadDailyUsage } from '../services/usage.js';
 import { publicUser } from '../services/homeowners.js';
+import { deleteHomeowner } from '../services/freshStart.js';
+import { addressFromBody } from '../services/places.js';
 
 const router = Router();
 
@@ -24,7 +26,6 @@ const userSchema = z.object({
   fullName: trimmed(2, 100),
   email: z.string().trim().toLowerCase().email('Enter a valid email address'),
   phone,
-  address: trimmed(5, 300),
   accountNumber: z.string().trim().max(30).optional().default(''),
   status: z.enum(['active', 'inactive']).default('active'),
 });
@@ -87,8 +88,9 @@ router.post(
   requireRole('admin'),
   asyncHandler(async (req, res) => {
     const data = parse(userSchema, req.body);
+    const addr = await addressFromBody(req.body, { required: true });
     await ensureEmailFree(data.email);
-    const user = await db.create(C.users, { ...data, createdAt: nowIso(), createdBy: req.admin.id });
+    const user = await db.create(C.users, { ...data, ...addr, createdAt: nowIso(), createdBy: req.admin.id });
     await logUserManagement({ admin: req.admin, userId: user.id, actionType: 'create', remarks: 'Account created by admin' });
     await logSystem({ category: 'admin_action', action: 'user_created', description: `Added homeowner ${user.fullName}`, status: 'success', actor: req.admin });
     res.status(201).json(publicUser(user));
@@ -136,26 +138,31 @@ router.patch(
     const existing = await db.get(C.users, req.params.id);
     if (!existing) throw notFound('User');
     const data = parse(userSchema, req.body);
+    // Address changes only when the dropdowns were filled in (older addresses stay as typed).
+    const addr = await addressFromBody(req.body, { required: false });
     await ensureEmailFree(data.email, existing.id);
-    const user = await db.update(C.users, existing.id, { ...data, updatedAt: nowIso() });
+    const user = await db.update(C.users, existing.id, { ...data, ...addr, updatedAt: nowIso() });
     const changed = Object.keys(data).filter((k) => data[k] !== existing[k]);
+    if (addr && addr.address !== existing.address) changed.push('address');
     await logUserManagement({ admin: req.admin, userId: user.id, actionType: data.status !== existing.status ? 'status_change' : 'update', remarks: changed.length ? `Updated ${changed.join(', ')}` : 'No changes' });
     res.json(publicUser(user));
   }),
 );
 
+// Deletes the homeowner and gives their devices a fresh start (see services/freshStart.js):
+// households and notifications are removed; devices are unassigned with their
+// activation code ready for the next homeowner. History and audit logs are kept.
 router.delete(
   '/:id',
   requireRole('admin'),
   asyncHandler(async (req, res) => {
     const user = await db.get(C.users, req.params.id);
     if (!user) throw notFound('User');
-    const houses = await db.list(C.houses, { where: [['userId', '==', user.id]] });
-    if (houses.length) throw conflict('Remove or reassign this user’s households before deleting the account. You can mark the user inactive instead.');
-    await db.remove(C.users, user.id);
-    await logUserManagement({ admin: req.admin, userId: user.id, actionType: 'delete', remarks: `Deleted ${user.fullName}` });
-    await logSystem({ category: 'admin_action', action: 'user_deleted', description: `Deleted homeowner ${user.fullName}`, status: 'warning', actor: req.admin });
-    res.status(204).end();
+    const result = await deleteHomeowner(user, req.admin);
+    const freed = result.devices.length ? ` and released ${result.devices.map((d) => d.deviceName).join(', ')}` : '';
+    await logUserManagement({ admin: req.admin, userId: user.id, actionType: 'delete', remarks: `Deleted ${user.fullName}${freed}` });
+    await logSystem({ category: 'admin_action', action: 'user_deleted', description: `Deleted homeowner ${user.fullName}${freed}`, status: 'warning', actor: req.admin });
+    res.json(result);
   }),
 );
 

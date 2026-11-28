@@ -10,21 +10,25 @@ import { Input, Select, Textarea } from '@/components/ui/Field';
 import { InlineNotice } from '@/components/ui/States';
 import { useToast } from '@/components/ui/Toast';
 import { HOUSE_STATUS, USER_STATUS, options } from '@/lib/labels';
+import { ADDRESS_FIELDS, AddressFields, addressValuesFromUser, validateAddress } from '@/components/domain/AddressFields';
 
-const emptyUser = { fullName: '', email: '', phone: '', address: '', accountNumber: '', status: 'active' };
+const emptyUser = { fullName: '', email: '', phone: '', accountNumber: '', status: 'active', provinceCode: '', cityCode: '', barangayCode: '', street: '', blockLot: '' };
 
 export function UserFormModal({ open, user, onClose, onSaved }) {
   const toast = useToast();
   const editing = Boolean(user);
+  // Older records only have a typed address: it is kept until all three dropdowns are chosen.
+  const addressRequired = !editing || Boolean(user?.addressParts);
   const form = useForm(emptyUser, {
     validate: (v) => ({
       fullName: rules.required(v.fullName, 'Full name') || rules.minLen(v.fullName, 2),
       email: rules.required(v.email, 'Email') || rules.email(v.email),
       phone: v.phone && !/^[+\d][\d\s-]{6,19}$/.test(v.phone.trim()) ? 'Enter a valid phone number' : null,
-      address: rules.required(v.address, 'Address') || rules.minLen(v.address, 5),
+      ...validateAddress(v, { required: addressRequired }),
     }),
     onSubmit: async (v) => {
-      const saved = await api(editing ? `/users/${user.id}` : '/users', { method: editing ? 'PATCH' : 'POST', body: v });
+      const body = v.provinceCode ? v : Object.fromEntries(Object.entries(v).filter(([k]) => !ADDRESS_FIELDS.includes(k)));
+      const saved = await api(editing ? `/users/${user.id}` : '/users', { method: editing ? 'PATCH' : 'POST', body });
       toast.success(editing ? 'User updated' : 'User added', saved.fullName);
       onSaved(saved);
       onClose();
@@ -32,7 +36,7 @@ export function UserFormModal({ open, user, onClose, onSaved }) {
   });
 
   useEffect(() => {
-    if (open) form.reset(user ? { ...emptyUser, ...Object.fromEntries(Object.keys(emptyUser).map((k) => [k, user[k] ?? emptyUser[k]])) } : emptyUser);
+    if (open) form.reset(user ? { ...emptyUser, ...Object.fromEntries(Object.keys(emptyUser).map((k) => [k, user[k] ?? emptyUser[k]])), ...addressValuesFromUser(user) } : emptyUser);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, user]);
 
@@ -55,7 +59,7 @@ export function UserFormModal({ open, user, onClose, onSaved }) {
         <Input label="Full name" required autoComplete="off" {...form.bind('fullName')} className="sm:col-span-2" />
         <Input label="Email" type="email" required autoComplete="off" {...form.bind('email')} />
         <Input label="Phone" type="tel" placeholder="+63 9XX XXX XXXX" {...form.bind('phone')} />
-        <Textarea label="Residential address" required rows={2} {...form.bind('address')} className="sm:col-span-2" />
+        <AddressFields form={form} required={addressRequired} legacyAddress={user?.addressParts ? null : user?.address} />
         <Input label="MCWD account number" hint="Optional" {...form.bind('accountNumber')} />
         <Select label="Account status" options={options(USER_STATUS)} {...form.bind('status')} />
       </form>

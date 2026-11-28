@@ -22,9 +22,10 @@ import mobileRoutes from './routes/mobile/index.js';
 import interruptionRoutes from './routes/interruptions.js';
 import firmwareRoutes from './routes/firmware.js';
 import rateRoutes from './routes/rates.js';
+import placeRoutes from './routes/places.js';
 import { activationCodesRouter, notificationsRouter, valveCommandsRouter } from './routes/operations.js';
 
-export function createApp() {
+export function createApp({ before } = {}) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -32,10 +33,15 @@ export function createApp() {
   app.use(express.json({ limit: '256kb' }));
   app.use(cookieParser());
 
+  before?.(app);
+
   app.get('/api/health', (_req, res) => res.json({ ok: true }));
 
   // IoT device ingestion (device-key auth).
   app.use('/api/device-api', deviceApiRoutes);
+
+  // Address lists (public: the registration screen needs them before sign-in).
+  app.use('/api/places', placeRoutes);
 
   // Homeowner mobile app API (bearer-token auth, own audience).
   app.use('/api/mobile', mobileRoutes);

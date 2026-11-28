@@ -7,7 +7,50 @@
       "devices": {
         ".read": "auth != null && auth.token.role === 'admin'",
         "$deviceId": {
-          ".read": "auth != null && auth.token.role === 'homeowner' && auth.token.email_verified === true && data.child('ownerId').val() === auth.uid"
+          ".read": "auth != null && auth.token.role === 'homeowner' && auth.token.email_verified === true && data.child('ownerId').val() === auth.uid",
+          "control": {
+            ".read": "auth != null && auth.token.role === 'device' && auth.token.deviceId === $deviceId"
+          },
+          "liveAt": {
+            ".write": "auth != null && auth.token.role === 'device' && auth.token.deviceId === $deviceId",
+            ".validate": "newData.isString() && newData.val().length < 40"
+          },
+          "updatedAt": {
+            ".write": "auth != null && auth.token.role === 'device' && auth.token.deviceId === $deviceId",
+            ".validate": "newData.isString() && newData.val().length < 40"
+          },
+          "flowRate": {
+            ".write": "auth != null && auth.token.role === 'device' && auth.token.deviceId === $deviceId",
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 500"
+          },
+          "flowReadingAt": {
+            ".write": "auth != null && auth.token.role === 'device' && auth.token.deviceId === $deviceId",
+            ".validate": "newData.isString() && newData.val().length < 40"
+          },
+          "vibrationLevel": {
+            ".write": "auth != null && auth.token.role === 'device' && auth.token.deviceId === $deviceId",
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 1023"
+          },
+          "vibrationReadingAt": {
+            ".write": "auth != null && auth.token.role === 'device' && auth.token.deviceId === $deviceId",
+            ".validate": "newData.isString() && newData.val().length < 40"
+          },
+          "vibrationSensorId": {
+            ".write": "auth != null && auth.token.role === 'device' && auth.token.deviceId === $deviceId",
+            ".validate": "newData.isString() && newData.val().length <= 64"
+          },
+          "piezos": {
+            "$piezo": {
+              "level": {
+                ".write": "auth != null && auth.token.role === 'device' && auth.token.deviceId === $deviceId && data.parent().exists()",
+                ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 1023"
+              },
+              "readingAt": {
+                ".write": "auth != null && auth.token.role === 'device' && auth.token.deviceId === $deviceId && data.parent().exists()",
+                ".validate": "newData.isString() && newData.val().length < 40"
+              }
+            }
+          }
         }
       },
       "alerts": {

@@ -180,10 +180,15 @@ export default function UserDetailPage({ params }) {
         onClose={() => setConfirm(null)}
         title={`Delete ${user.fullName}?`}
         confirmLabel="Delete user"
-        message={houses.length ? 'This user still has households. Remove them first, or mark the user inactive instead.' : 'This permanently removes the homeowner account. Management history is kept.'}
+        message={
+          houses.length
+            ? `This permanently removes the homeowner account and its ${houses.length === 1 ? 'household' : `${houses.length} households`}. Every device assigned to them is unassigned for a fresh start: its sensors keep working and its activation code can be used again by the next homeowner. Usage history and audit logs are kept.`
+            : 'This permanently removes the homeowner account. Management history is kept.'
+        }
         onConfirm={async () => {
-          await api(`/users/${user.id}`, { method: 'DELETE' });
-          toast.success('User deleted');
+          const res = await api(`/users/${user.id}`, { method: 'DELETE' });
+          const freed = res?.devices?.length ? `${res.devices.length} device${res.devices.length === 1 ? '' : 's'} released for a fresh start` : undefined;
+          toast.success('User deleted', freed);
           router.replace('/users');
         }}
       />

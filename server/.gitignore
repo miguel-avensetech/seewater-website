@@ -4,3 +4,5 @@ data/
 serviceAccountKey.json
 *.log
 .env.emulator
+.vercel
+.env*

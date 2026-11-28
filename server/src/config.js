@@ -27,6 +27,8 @@ export const config = {
     storageBucket: env.FIREBASE_STORAGE_BUCKET,
     // Realtime Database holds live state (current readings, device status, active alerts, valves).
     databaseURL: env.FIREBASE_DATABASE_URL,
+    // Public Web API key; ESP32s use it to exchange their custom token for an ID token.
+    webApiKey: env.FIREBASE_WEB_API_KEY,
     // Storage is optional (requires the Blaze plan for new projects).
     storageEnabled: env.FIREBASE_STORAGE_ENABLED !== 'false',
     // When these are set (Firebase Emulator Suite), the Admin SDK talks to the
@@ -54,9 +56,9 @@ export const config = {
   smtp: {
     host: env.SMTP_HOST,
     port: Number(env.SMTP_PORT || 587),
-    user: env.SMTP_USER,
-    pass: env.SMTP_PASS,
-    from: env.MAIL_FROM || 'SeeWater <no-reply@seewater.local>',
+    user: env.SMTP_USER?.trim() || '',
+    pass: env.SMTP_PASS || '',
+    from: env.MAIL_FROM || '', // display name is always "SeeWater"; address defaults to SMTP_USER
   },
 
   // Expo push notifications (https://docs.expo.dev/push-notifications/sending-notifications/).

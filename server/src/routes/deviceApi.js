@@ -16,6 +16,8 @@ import { acknowledgeValveCommand } from '../services/valves.js';
 import { markCodeUsed, resolveActivationCode } from '../services/activationCodes.js';
 import { deviceConfig } from '../services/deviceConfig.js';
 import { activeFirmwareUpdate, setFirmwareStatus } from '../services/firmware.js';
+import { config } from '../config.js';
+import { adminAuth } from '../lib/firebaseAdmin.js';
 
 const router = Router();
 
@@ -98,6 +100,21 @@ router.post(
 
 router.use(requireDevice);
 
+// Firebase credentials for the device's direct Realtime Database link. The ESP32 swaps
+// the custom token for an ID token (Identity Toolkit, with apiKey) and then writes its
+// live values to live/devices/{deviceId} and reads live/devices/{deviceId}/control.
+// database.rules.json limits that token to this one device's live fields.
+router.post(
+  '/rtdb-token',
+  asyncHandler(async (req, res) => {
+    if (!config.firebase.webApiKey || !config.firebase.databaseURL) {
+      return res.status(503).json({ error: { message: 'Direct Realtime Database access is not configured (FIREBASE_WEB_API_KEY / FIREBASE_DATABASE_URL).' } });
+    }
+    const customToken = await adminAuth().createCustomToken(`device_${req.device.id}`, { role: 'device', deviceId: req.device.id });
+    res.json({ customToken, apiKey: config.firebase.webApiKey, databaseURL: config.firebase.databaseURL.replace(/\/$/, ''), path: `live/devices/${req.device.id}` });
+  }),
+);
+
 const heartbeatSchema = z.object({
   firmwareVersion: z.string().trim().max(50).optional(),
   signalStrength: z.number().min(-120).max(0).optional(),
@@ -168,7 +185,7 @@ router.get(
     if (fw) commands.push({ type: 'firmware', updateId: fw.id, version: fw.targetVersion, url: fw.url, sha256: fw.sha256, status: fw.status, requestedAt: fw.requestedAt });
     // Current sensor calibration; apply it when config.version differs from the
     // one the device last applied, then report that version in the heartbeat.
-    res.json({ commands, config: await deviceConfig(req.device.id) });
+    res.json({ commands, config: await deviceConfig(req.device.id), valveId: valves[0]?.id ?? null });
   }),
 );
 

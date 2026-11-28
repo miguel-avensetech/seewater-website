@@ -3,14 +3,15 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import rateLimit from 'express-rate-limit';
 import { db, C } from '../../db/index.js';
-import { asyncHandler, badRequest, conflict, forbidden, unauthorized } from '../../lib/errors.js';
+import { HttpError, asyncHandler, badRequest, conflict, forbidden, unauthorized } from '../../lib/errors.js';
 import { nowIso } from '../../lib/time.js';
 import { parse, trimmed, z } from '../../lib/validate.js';
 import { requireHomeowner, signHomeownerToken } from '../../middleware/homeownerAuth.js';
 import { logSystem, logUserManagement } from '../../services/activity.js';
 import { publicUser } from '../../services/homeowners.js';
-import { sendMail, verificationEmail } from '../../services/mailer.js';
+import { mailConfigured, sendMail, verificationEmail } from '../../services/mailer.js';
 import { NOTIFICATION_PREF_DEFAULTS } from '../../services/notify.js';
+import { addressFromBody } from '../../services/places.js';
 
 const router = Router();
 
@@ -36,7 +37,8 @@ async function issueVerification(user) {
   await db.update(C.users, user.id, {
     verification: { codeHash: hashCode(code), expiresAt: new Date(Date.now() + CODE_TTL_MIN * 60000).toISOString(), attempts: 0, sentAt: nowIso() },
   });
-  await sendMail({ to: user.email, ...verificationEmail(user.fullName, code) });
+  const { delivered } = await sendMail({ to: user.email, ...verificationEmail(user.fullName, code) });
+  return delivered;
 }
 
 const session = (user) => ({ token: signHomeownerToken(user), user: publicUser(user) });
@@ -46,50 +48,57 @@ const signupSchema = z.object({
   email,
   password,
   phone,
-  address: z.string().trim().max(300).optional().default(''),
 });
 
 /**
- * Sign-up (no email verification: the account is ready immediately and the response
- * is a signed-in session). If MCWD already created a homeowner record with this email
- * (Admin → User Management), the app account is attached to that record, so households
- * and devices assigned by the admin carry over.
+ * Sign-up with email verification: the account is created with a *pending* password
+ * and a 6-digit code is emailed (valid 15 min, 5 attempts). The password only becomes
+ * active in POST /verify-email, which returns the signed-in session. If MCWD already
+ * created a homeowner record with this email (Admin → User Management), the app account
+ * is attached to that record, so households and devices assigned by the admin carry over.
+ * Signing up again before verifying replaces the pending password and sends a new code.
  */
 router.post(
   '/signup',
   limiter(10),
   asyncHandler(async (req, res) => {
     const data = parse(signupSchema, req.body);
+    // Province → city → barangay (required), street and block/lot (optional).
+    const { address, addressParts } = await addressFromBody(req.body, { required: true });
     const [existing] = await db.list(C.users, { where: [['email', '==', data.email]], limit: 1 });
-    const passwordHash = await bcrypt.hash(data.password, 12);
-    const verifiedFields = { passwordHash, pendingPasswordHash: null, emailVerified: true, emailVerifiedAt: nowIso(), verification: null };
+    const pendingPasswordHash = await bcrypt.hash(data.password, 12);
 
     let user;
     if (existing) {
       if (existing.passwordHash) throw conflict('An account with this email already exists. Please sign in instead.');
       if (existing.status === 'inactive') throw forbidden('This account has been deactivated. Please contact MCWD.');
-      // Admin-created record: keep MCWD's details, fill in anything missing.
+      // Admin-created record (or an unfinished sign-up): keep its details, fill in anything missing.
       user = await db.update(C.users, existing.id, {
-        ...verifiedFields,
+        pendingPasswordHash,
         ...(!existing.phone && data.phone && { phone: data.phone }),
-        ...(!existing.address && data.address && { address: data.address }),
+        ...(!existing.addressParts && { address, addressParts }),
       });
     } else {
       user = await db.create(C.users, {
         fullName: data.fullName,
         email: data.email,
         phone: data.phone,
-        address: data.address,
+        address,
+        addressParts,
         accountNumber: '',
         status: 'active',
         registeredVia: 'mobile_app',
-        ...verifiedFields,
+        passwordHash: null,
+        pendingPasswordHash,
+        emailVerified: false,
+        verification: null,
         tokenVersion: 0,
         expoPushTokens: [],
         createdAt: nowIso(),
       });
     }
-    res.status(201).json({ ...session(user), email: user.email, verificationRequired: false, linkedToExistingRecord: Boolean(existing) });
+    const emailSent = await issueVerification(user);
+    res.status(201).json({ email: user.email, verificationRequired: true, emailSent, linkedToExistingRecord: Boolean(existing?.createdBy) });
   }),
 );
 
@@ -138,8 +147,8 @@ router.post(
     const { email: addr } = parse(z.object({ email }), req.body);
     const [user] = await db.list(C.users, { where: [['email', '==', addr]], limit: 1 });
     // Same response whether or not the account exists.
-    if (user?.pendingPasswordHash) await issueVerification(user);
-    res.json({ ok: true });
+    const emailSent = user?.pendingPasswordHash ? await issueVerification(user) : mailConfigured();
+    res.json({ ok: true, emailSent });
   }),
 );
 
@@ -153,22 +162,26 @@ router.post(
     const ok = await bcrypt.compare(data.password, user?.passwordHash || user?.pendingPasswordHash || DUMMY_HASH);
     if (!user || !ok) throw unauthorized('Incorrect email or password.');
     if (user.status !== 'active') throw forbidden('This account has been deactivated. Please contact MCWD.');
-    // Email verification is no longer required. Accounts that signed up before this
-    // change and never verified only have a pending password: activate it now.
-    const patch = { lastLoginAt: nowIso() };
-    if (!user.passwordHash && user.pendingPasswordHash) Object.assign(patch, { passwordHash: user.pendingPasswordHash, pendingPasswordHash: null, verification: null });
-    if (!user.emailVerified) Object.assign(patch, { emailVerified: true, emailVerifiedAt: nowIso() });
-    const updated = await db.update(C.users, user.id, patch);
+    if (!user.passwordHash) {
+      // Signed up but never entered the emailed code: send a fresh one (at most once a
+      // minute) and send the app to the verification screen.
+      const sentAt = Date.parse(user.verification?.sentAt ?? 0) || 0;
+      if (Date.now() - sentAt > 60000) await issueVerification(user);
+      throw new HttpError(403, 'Please verify your email first. We sent a 6-digit code to your inbox.', { code: 'EMAIL_NOT_VERIFIED' });
+    }
+    const updated = await db.update(C.users, user.id, { lastLoginAt: nowIso() });
     res.json(session(updated));
   }),
 );
+
+// Lets the verify screen say plainly when the server can't send email yet.
+router.get('/email-status', (_req, res) => res.json({ emailConfigured: mailConfigured() }));
 
 router.get('/me', requireHomeowner, (req, res) => res.json({ user: publicUser(req.user) }));
 
 const profileSchema = z.object({
   fullName: trimmed(2, 100),
   phone,
-  address: z.string().trim().max(300).optional().default(''),
 });
 
 router.patch(
@@ -176,7 +189,9 @@ router.patch(
   requireHomeowner,
   asyncHandler(async (req, res) => {
     const data = parse(profileSchema, req.body);
-    const updated = await db.update(C.users, req.user.id, { ...data, updatedAt: nowIso() });
+    // The address changes only when the dropdowns were filled in (older addresses stay as typed).
+    const addr = await addressFromBody(req.body, { required: false });
+    const updated = await db.update(C.users, req.user.id, { ...data, ...addr, updatedAt: nowIso() });
     await logUserManagement({ admin: { id: null }, userId: req.user.id, actionType: 'profile_updated_by_homeowner', remarks: 'Updated in the mobile app' });
     res.json({ user: publicUser(updated) });
   }),

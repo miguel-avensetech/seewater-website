@@ -1,7 +1,7 @@
 // Firebase Admin SDK — trusted server environment only. Never import this from
 // the admin website or the mobile app.
 
-import { applicationDefault, cert, getApps, initializeApp } from 'firebase-admin/app';
+import { cert, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore } from 'firebase-admin/firestore';
 import { getStorage } from 'firebase-admin/storage';
@@ -24,7 +24,9 @@ export function firebaseApp() {
           'Service accounts → Generate new private key, and save it there (never commit it).',
       );
     }
-    credential = applicationDefault();
+    // cert() (not applicationDefault) so custom tokens for devices are signed locally
+    // with the key, without needing the IAM Service Account Credentials API.
+    credential = cert(serviceAccountPath);
   }
   else if (!emulators) {
     throw new Error(

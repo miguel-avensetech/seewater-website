@@ -28,4 +28,9 @@ export const C = {
   firmwareUpdates: 'firmwareUpdates', // OTA firmware jobs, one per device
   feedback: 'feedback', // user suggestions / complaints / reports
   settings: 'settings',
+  // Philippine places (PSGC): places/provinces = list of provinces, placeProvinces/{code} =
+  // a province's cities/municipalities, placeCities/{code} = a city's barangays.
+  places: 'places',
+  placeProvinces: 'placeProvinces',
+  placeCities: 'placeCities',
 };

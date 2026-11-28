@@ -1,0 +1,10 @@
+# Never upload secrets or local data
+.env
+.env.*
+serviceAccountKey.json
+*serviceAccountKey*.json
+data/
+zshots/
+test/
+*.log
+node_modules/

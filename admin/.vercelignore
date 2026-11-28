@@ -1,0 +1,5 @@
+.env
+.env.*
+zshots/
+node_modules/
+.next/

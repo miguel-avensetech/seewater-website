@@ -16,6 +16,7 @@ import { db } from '../db/index.js';
 import { adminDatabase } from '../lib/firebaseAdmin.js';
 import { connectionStatus } from './deviceStatus.js';
 import { primarySensor } from '../lib/sensors.js';
+import { buildDeviceConfig } from './deviceConfig.js';
 
 const enabled = () => config.dbDriver === 'firestore' && process.env.LIVE_SYNC !== 'false';
 
@@ -89,6 +90,13 @@ export async function syncLiveDevice(deviceId) {
           updatedAt: valve.lastUpdated ?? null,
         }
       : null,
+    // Read by the device itself (direct RTDB link): when configVersion or the valve
+    // command changes, the ESP32 fetches GET /api/device-api/commands right away.
+    control: {
+      configVersion: buildDeviceConfig(sensors, device).version,
+      valveCommand: valve?.commandStatus === 'pending' && valve.commandId ? { valveId: valve.id, commandId: valve.commandId, state: valve.requestedState ?? null } : null,
+      active: device.activationStatus === 'activated',
+    },
     updatedAt: new Date().toISOString(),
   });
 }

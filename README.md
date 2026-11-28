@@ -158,6 +158,23 @@ The server decides the source from the device record; a payload cannot claim to 
   manuscript's relay design cannot, so the UIs say physical confirmation is unavailable. Commands can
   be cancelled while pending. Sample devices offer a clearly labelled simulate button; real devices never do.
 
+## Addresses (Province → City/Municipality → Barangay)
+
+Homeowner addresses are chosen from dropdowns (registration, app Profile → Edit, admin
+Add/Edit User), then Street and Block & Lot are typed (optional). The lists are PSA's
+Philippine Standard Geographic Code (PSGC) for all of Luzon, Visayas and Mindanao:
+82 provinces (Metro Manila counted as one), 1,634 cities/municipalities, 42,046 barangays.
+
+* Stored in Firestore: `places/provinces`, `placeProvinces/{code}` (its cities),
+  `placeCities/{code}` (its barangays), ~1,700 documents.
+* Load or refresh: `npm run import-places` in `website/server` (downloads from
+  psgc.gitlab.io; `-- --dry-run` checks without writing). Re-run when PSA updates the PSGC.
+* Public API: `GET /api/places/provinces`, `/api/places/provinces/:code/cities`,
+  `/api/places/cities/:code/barangays` (also under `/api/mobile/places`).
+* The server checks that the barangay is in the city and the city in the province, then
+  saves `addressParts` (codes + names) and `address` (one formatted line, used everywhere else).
+  Older users keep their typed address until it is edited with the dropdowns.
+
 ## Homeowner mobile API (`/api/mobile`)
 
 Bearer-token auth (`Authorization: Bearer …`, audience `seewater-homeowner`). Homeowner tokens are
