@@ -12,7 +12,7 @@ router.get(
   asyncHandler(async (req, res) => {
     const valve = await db.get(C.valves, req.params.id);
     if (!valve) throw notFound('Valve');
-    res.json({ items: await recentValveCommands(valve.id, 20) });
+    res.json({ items: await recentValveCommands(valve, 20) });
   }),
 );
 

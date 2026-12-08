@@ -7,14 +7,41 @@ import { getSettings } from './settings.js';
 import { primarySensor } from '../lib/sensors.js';
 import { classifyFlow, getThresholdProfile, getVibrationBaseline, vibrationLimit } from './thresholds.js';
 import { requestValveCommand } from './valves.js';
-import { notifyUser } from './notify.js';
+import { notifyHousehold } from './notify.js';
+import { shareIfUnassigned } from './sharing.js';
 import { checkDailyUsageLimit } from './usageLimit.js';
 import { completeFirmwareFromHeartbeat } from './firmware.js';
 
 // Readings are classified by origin on the server — never trusted from the payload.
 const sourceOf = (device) => (device.isSimulated ? 'simulated' : 'device');
 
-export async function recordHeartbeat(device, { firmwareVersion, signalStrength, batteryLevel, configVersion }) {
+// The valve controller's own report (heartbeat): keeps the stored state true after a power
+// cut or a manual switch, and shows the state before the first command. A command in
+// progress is settled by its acknowledgement instead.
+async function syncValveState(device, state) {
+  const [valve] = await db.list(C.valves, { where: [['deviceId', '==', device.id]] });
+  if (!valve || valve.commandStatus === 'pending' || valve.status === state) return;
+  await db.update(C.valves, valve.id, { status: state, positionConfirmed: false, lastUpdated: nowIso() });
+  await logDevice({ deviceId: device.id, eventType: 'valve_state_reported', description: `Valve controller reports the valve ${state} (was ${valve.status ?? 'unknown'})`, status: 'info', source: sourceOf(device) });
+}
+
+// The valve has no position switch; the flow sensor in the same line verifies it. Water
+// passing while it is open confirms "open"; water passing while it is closed means it
+// did not shut (position no longer verified).
+async function verifyValveByFlow(device, flowRate) {
+  const [valve] = await db.list(C.valves, { where: [['deviceId', '==', device.id]] });
+  if (!valve || valve.commandStatus === 'pending') return;
+  const flowing = flowRate >= 0.3;
+  if (valve.status === 'open' && flowing && !valve.positionConfirmed) {
+    await db.update(C.valves, valve.id, { positionConfirmed: true, positionVerifiedAt: nowIso(), lastUpdated: nowIso() });
+  } else if (valve.status === 'closed' && flowing && valve.positionConfirmed) {
+    await db.update(C.valves, valve.id, { positionConfirmed: false, lastUpdated: nowIso() });
+    await logDevice({ deviceId: device.id, eventType: 'valve_flow_mismatch', description: `Water flowing (${flowRate.toFixed(1)} L/min) while the valve is closed`, status: 'warning', source: sourceOf(device) });
+  }
+}
+
+export async function recordHeartbeat(device, { firmwareVersion, signalStrength, batteryLevel, configVersion, controllerConnected, valveState }) {
+  device = await shareIfUnassigned(device);
   const wasOnline = device.connectionStatus === 'online';
   const source = sourceOf(device);
   const patch = {
@@ -23,6 +50,8 @@ export async function recordHeartbeat(device, { firmwareVersion, signalStrength,
     ...(firmwareVersion && { firmwareVersion }),
     ...(signalStrength != null && { signalStrength }),
     ...(batteryLevel != null && { batteryLevel }),
+    // Arduino Uno (flow sensor + valve relay) answering on the serial link; null = not reported.
+    ...(controllerConnected != null && { controllerConnected }),
     ...(configVersion && { appliedConfigVersion: configVersion, configAppliedAt: nowIso() }),
   };
   await db.update(C.devices, device.id, patch);
@@ -34,6 +63,7 @@ export async function recordHeartbeat(device, { firmwareVersion, signalStrength,
     recordedAt: patch.lastOnline,
   });
 
+  if (valveState) await syncValveState(device, valveState);
   if (firmwareVersion) await completeFirmwareFromHeartbeat(device, firmwareVersion);
   if (firmwareVersion && device.firmwareVersion && firmwareVersion !== device.firmwareVersion) {
     await logDevice({ deviceId: device.id, eventType: 'firmware_updated', description: `Firmware ${device.firmwareVersion} → ${firmwareVersion}`, status: 'success', source });
@@ -95,15 +125,12 @@ async function raiseAlert({ sensor, device, alertType, severityLevel, descriptio
   });
   await logSystem({ category, action: `${alertType}_detected`, description, status: severityLevel, deviceId: device.id, houseId: device.houseId, source });
 
-  const house = device.houseId ? await db.get(C.houses, device.houseId) : null;
-  if (house?.userId) {
-    await notifyUser(house.userId, {
-      alertId: alert.id,
-      title: alertType === 'possible_leak' ? 'Possible leak detected' : 'High water flow detected',
-      message: description,
-      notificationType: alertType,
-    });
-  }
+  await notifyHousehold(device.houseId, {
+    alertId: alert.id,
+    title: alertType === 'possible_leak' ? 'Possible leak detected' : 'High water flow detected',
+    message: description,
+    notificationType: alertType,
+  });
   return alert;
 }
 
@@ -116,6 +143,7 @@ async function raiseAlert({ sensor, device, alertType, severityLevel, descriptio
  * treated as environmental noise and only logged as a sensor event.
  */
 export async function ingestReadings(device, allReadings) {
+  device = await shareIfUnassigned(device);
   // Readings are stored even before a homeowner links the device (houseId null), so a
   // powered unit reaches the database right away. Water usage, alerts and automatic
   // shutoff need a household and start once the device is linked.
@@ -237,6 +265,8 @@ export async function ingestReadings(device, allReadings) {
       }
     }
   }
+
+  if (batchFlow != null) await verifyValveByFlow(device, batchFlow);
 
   if (device.connectionStatus !== 'online') await recordHeartbeat(device, {});
   else await db.update(C.devices, device.id, { lastOnline: nowIso() });

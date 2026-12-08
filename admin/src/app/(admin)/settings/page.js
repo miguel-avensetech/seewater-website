@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { BellRing, Eye, EyeOff, KeyRound, Moon, Save, SlidersHorizontal, Trash2, Upload, UserCircle2, AlertTriangle } from 'lucide-react';
+import { BellRing, Eye, EyeOff, KeyRound, Moon, Save, SlidersHorizontal, Trash2, Upload, UserCircle2, AlertTriangle, Users } from 'lucide-react';
 import { api } from '@/lib/api';
 import { useApi } from '@/hooks/useApi';
 import { useForm, rules } from '@/hooks/useForm';
@@ -245,6 +245,7 @@ function SystemSection() {
           leakAlertsEnabled: v.leakAlertsEnabled,
           highFlowAlertsEnabled: v.highFlowAlertsEnabled,
           deviceOfflineAlertsEnabled: v.deviceOfflineAlertsEnabled,
+          sharedDevicesEnabled: Boolean(v.sharedDevicesEnabled),
           autoShutoffOnCriticalLeak: v.autoShutoffOnCriticalLeak,
           highFlowWarningLpm: Number(v.highFlowWarningLpm),
           highFlowCriticalLpm: Number(v.highFlowCriticalLpm),
@@ -273,6 +274,14 @@ function SystemSection() {
     <form onSubmit={form.handleSubmit} noValidate className="space-y-6">
       {!canEdit && <InlineNotice tone="info">Your account is read-only. Only administrators can change system settings.</InlineNotice>}
       {form.formError && !Object.keys(form.errors).length && <InlineNotice tone="crit">{form.formError}</InlineNotice>}
+      <Card>
+        <CardHeader icon={Users} title="Shared devices" />
+        <CardBody className="space-y-3">
+          <Switch disabled={disabled} checked={Boolean(v.sharedDevicesEnabled)} onChange={(c) => form.set('sharedDevicesEnabled', c)} label="Share devices with every homeowner" description="Every homeowner account, including new ones, can monitor and control the activated devices that have no private household." />
+          <p className="text-[13px] text-muted">Any of them can close or open the water valve, and all of them get the alerts. A device assigned to a specific homeowner stays private; unassign it to share it.</p>
+        </CardBody>
+      </Card>
+
       <Card>
         <CardHeader icon={BellRing} title="Alert notifications" description="Controls which detections create alerts and homeowner notifications." />
         <CardBody className="divide-y divide-line [&>*]:py-4 [&>*:first-child]:pt-0 [&>*:last-child]:pb-0">

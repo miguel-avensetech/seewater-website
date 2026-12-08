@@ -98,11 +98,12 @@ export default function DeviceDetailPage({ params }) {
                   { label: 'Firmware', value: <span className="font-mono">{device.firmwareVersion || '—'}</span> },
                   { label: 'Last seen', value: device.lastOnline ? `${fmtRelative(device.lastOnline)} (${fmtDateTime(device.lastOnline)})` : 'Never' },
                   { label: 'Signal strength', value: device.signalStrength != null ? `${device.signalStrength} dBm` : '—' },
-                  { label: 'Household', value: device.houseName ? <Link className="font-semibold text-ocean-700 hover:underline" href={`/users/${device.ownerId}`}>{device.houseName}</Link> : <span className="text-warn-700">Unassigned</span> },
+                  { label: 'Flow/valve controller', value: device.controllerConnected == null ? '—' : device.controllerConnected ? 'Connected' : <span className="text-warn-700">Not responding (check the Arduino Uno)</span> },
+                  { label: 'Household', value: device.houseName ? device.ownerId ? <Link className="font-semibold text-ocean-700 hover:underline" href={`/users/${device.ownerId}`}>{device.houseName}</Link> : device.houseName : <span className="text-warn-700">Unassigned</span> },
                   { label: 'Address', value: device.address },
                   { label: 'Registered', value: `${fmtDate(device.registeredAt)}${device.registeredByName ? ` by ${device.registeredByName}` : ''}` },
                   { label: 'Activated', value: device.activatedAt ? fmtDateTime(device.activatedAt) : '—' },
-                  { label: 'Homeowner app link', value: device.linkedUserName ? `${device.linkedUserName} · ${fmtDate(device.linkedAt)}` : 'Not linked in the mobile app yet' },
+                  { label: 'Homeowner app link', value: device.houseName && !device.ownerId ? 'Shared with every homeowner' : device.linkedUserName ? `${device.linkedUserName} · ${fmtDate(device.linkedAt)}` : 'Not linked in the mobile app yet' },
                   { label: 'Notes', value: device.notes || '—' },
                 ]}
               />

@@ -33,10 +33,18 @@ export async function notifyUser(userId, { title, message, notificationType, ale
   return notification;
 }
 
-export async function notifyHouseOwner(houseId, payload) {
-  if (!houseId) return null;
-  const house = await db.get(C.houses, houseId);
-  return house?.userId ? notifyUser(house.userId, payload) : null;
+// Who follows a household: its owner, or every active app account for the shared household.
+export async function householdMembers(house) {
+  if (!house) return [];
+  if (house.shared) return (await db.list(C.users, { where: [['status', '==', 'active']] })).filter((u) => u.passwordHash);
+  const owner = house.userId ? await db.get(C.users, house.userId) : null;
+  return owner ? [owner] : [];
+}
+
+export async function notifyHousehold(houseId, payload) {
+  if (!houseId) return [];
+  const members = await householdMembers(await db.get(C.houses, houseId));
+  return Promise.all(members.map((u) => notifyUser(u.id, payload)));
 }
 
 // Expo push service. Best-effort: failures never block the caller.

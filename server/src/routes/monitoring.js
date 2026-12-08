@@ -18,7 +18,10 @@ async function houseSnapshot(house, ctx) {
   const vib = sensors.find((s) => s.sensorType === 'vibration');
   const profile = flow ? await getThresholdProfile(flow, settings) : null;
   const baseline = vib ? await getVibrationBaseline(vib.id) : null;
-  const device = devices[0] ?? null;
+  // A household can have several units (main unit + piezo units): describe the one that
+  // carries the flow sensor, else whichever is online.
+  const device = devices.find((d) => d.id === flow?.deviceId) ?? devices.find((d) => d.connectionStatus === 'online') ?? devices[0] ?? null;
+  const valve = devices.map((d) => valvesByDevice.get(d.id)).find(Boolean) ?? null;
   const source = device?.isSimulated ? 'simulated' : 'device';
   const flowStatus = classifyFlow(flow?.lastFlowRate, profile);
   const limit = vibrationLimit(baseline);
@@ -31,6 +34,7 @@ async function houseSnapshot(house, ctx) {
   return {
     houseId: house.id,
     ...lk.describeHouse(house.id),
+    shared: Boolean(house.shared),
     houseStatus: house.houseStatus,
     status,
     device: device && {
@@ -62,7 +66,7 @@ async function houseSnapshot(house, ctx) {
       dataState: dataState(source, vib.lastReadingAt),
     },
     todayLiters: usageToday.filter((u) => u.houseId === house.id).reduce((s, u) => s + u.litersUsed, 0),
-    valve: device ? valvesByDevice.get(device.id) ?? null : null,
+    valve,
     openAlerts: alerts.map((a) => ({ id: a.id, alertType: a.alertType, severityLevel: a.severityLevel, createdAt: a.createdAt })),
   };
 }

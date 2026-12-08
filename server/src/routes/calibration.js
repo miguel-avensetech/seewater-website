@@ -23,7 +23,8 @@ export const CALIBRATION_INTERVAL_DAYS = 180;
 //   no_device       device never connected, or no readings from this sensor yet
 //   awaiting_device calibrated here, but the device hasn't confirmed it
 export function calibrationStatus(sensor, device, configSync) {
-  if (device && (['never_connected', 'not_activated'].includes(device.connectionStatus) || !sensor.lastReadingAt)) return 'no_device';
+  // A unit that is online (talking to Firebase, even before activation) counts as detected.
+  if (device && device.connectionStatus !== 'online' && (['never_connected', 'not_activated'].includes(device.connectionStatus) || !sensor.lastReadingAt)) return 'no_device';
   if (!sensor.lastCalibratedAt) return 'not_calibrated';
   if (device && configSync !== 'synced') return 'awaiting_device';
   const ageDays = (Date.now() - Date.parse(sensor.lastCalibratedAt)) / 86400000;

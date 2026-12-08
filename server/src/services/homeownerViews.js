@@ -6,14 +6,16 @@ import { addDays, dayKey, startOfDay } from '../lib/time.js';
 import { primarySensor } from '../lib/sensors.js';
 import { dataState } from './dataState.js';
 import { withStatus } from './deviceStatus.js';
+import { recentReadings } from './recent.js';
 import { getSettings } from './settings.js';
+import { ttlCache } from '../lib/ttlCache.js';
 import { classifyFlow, getThresholdProfile, getVibrationBaseline, vibrationLimit } from './thresholds.js';
 import { interruptionStatus } from '../routes/interruptions.js';
 
 // Water interruptions whose areas match the homeowner's addresses (same rule
 // as area announcements): ongoing and scheduled, plus ones closed recently.
 export async function interruptionsForUser(user, scope, { recentDays = 14 } = {}) {
-  const addresses = [user.address, ...scope.houses.map((h) => h.address)].filter(Boolean).join(' ').toLowerCase();
+  const addresses = [user.address, ...scope.ownHouses.map((h) => h.address)].filter(Boolean).join(' ').toLowerCase();
   if (!addresses) return [];
   const cutoff = new Date(Date.now() - recentDays * 86400000).toISOString();
   const rank = { ongoing: 0, scheduled: 1, completed: 2, cancelled: 3 };
@@ -61,6 +63,9 @@ export async function deviceSnapshots(scope, settings) {
           }),
       );
       const vibration = vib ? vibrations.find((v) => v.sensorId === vib.id) ?? null : null;
+      const flowState = flow && online ? dataState(source, flow.lastReadingAt) : null;
+      // Online unit whose flow sensor board is silent: there is no current flow to show.
+      const flowCurrent = online && device.controllerConnected !== false && flowState !== 'stored';
       const house = scope.houses.find((h) => h.id === device.houseId);
       const valve = valves.find((v) => v.deviceId === device.id) ?? null;
 
@@ -72,20 +77,22 @@ export async function deviceSnapshots(scope, settings) {
         connectionStatus: device.connectionStatus,
         lastOnline: device.lastOnline ?? null,
         signalStrength: device.signalStrength ?? null,
+        // Arduino Uno link (flow sensor + valve relay): true/false, null when not reported.
+        controllerConnected: online ? device.controllerConnected ?? null : null,
         isSimulated: Boolean(device.isSimulated),
         linkedAt: device.linkedAt ?? null,
-        house: house ? { id: house.id, houseName: house.houseName, address: house.address } : null,
+        house: house ? { id: house.id, houseName: house.houseName, address: house.address, shared: Boolean(house.shared) } : null,
         // Readings from an offline device are not "current": report them as unavailable.
         flow: flow && {
           sensorId: flow.id,
           location: flow.sensorLocation,
-          flowRate: online ? flow.lastFlowRate ?? null : null,
+          flowRate: flowCurrent ? flow.lastFlowRate ?? null : null,
           lastKnownFlowRate: flow.lastFlowRate ?? null,
           lastReadingAt: flow.lastReadingAt ?? null,
-          status: online ? classifyFlow(flow.lastFlowRate, profile) : 'unknown',
+          status: flowCurrent ? classifyFlow(flow.lastFlowRate, profile) : 'unknown',
           warningLevel: profile?.warningLevel ?? null,
           criticalLevel: profile?.criticalLevel ?? null,
-          dataState: online ? dataState(source, flow.lastReadingAt) : flow.lastReadingAt ? (source === 'simulated' ? 'simulated' : 'stored') : 'no_data',
+          dataState: flowCurrent ? flowState : flow.lastReadingAt ? (source === 'simulated' ? 'simulated' : 'stored') : 'no_data',
         },
         // `vibration` = the piezo reporting now (leak check); `vibrations` = all piezos.
         vibration,
@@ -98,6 +105,7 @@ export async function deviceSnapshots(scope, settings) {
           requestedAt: valve.requestedAt ?? null,
           acknowledgedAt: valve.acknowledgedAt ?? null,
           positionConfirmed: Boolean(valve.positionConfirmed),
+          lastUpdated: valve.lastUpdated ?? null,
           controlType: valve.controlType,
         },
       };
@@ -117,11 +125,17 @@ export function continuousFlowMinutes(flowReadings, minFlow) {
   return Math.round((Date.parse(sorted[0].recordedAt) - Date.parse(earliest)) / 60000);
 }
 
+// Daily totals change once a minute at most and are the same for everyone: shared briefly.
+const usageCache = ttlCache(process.env.NODE_ENV === 'test' ? -1 : 20000);
+async function usageSince(date) {
+  return usageCache.get(date) ?? usageCache.set(date, await db.list(C.waterUsage, { where: [['date', '>=', date]] }));
+}
+
 export async function usageSummary(scope) {
   const today = startOfDay();
   const monthStart = new Date(today.getFullYear(), today.getMonth(), 1);
   const from = addDays(today, -28) < monthStart ? addDays(today, -28) : monthStart;
-  const rows = (await db.list(C.waterUsage, { where: [['date', '>=', dayKey(from)]] })).filter((r) => scope.ownsHouse(r.houseId));
+  const rows = (await usageSince(dayKey(from))).filter((r) => scope.ownsHouse(r.houseId));
 
   const todayKey = dayKey(today);
   const todayLiters = rows.filter((r) => r.date === todayKey).reduce((s, r) => s + r.litersUsed, 0);
@@ -179,7 +193,7 @@ export async function homeOverview(user, scope) {
 
   const since = new Date(Date.now() - 3 * 3600000).toISOString();
   const recentFlow = scope.devices.length
-    ? (await db.list(C.sensorReadings, { where: [['recordedAt', '>=', since]] })).filter((r) => scope.ownsDevice(r.deviceId) && r.readingType === 'flow')
+    ? (await recentReadings(since)).filter((r) => scope.ownsDevice(r.deviceId) && r.readingType === 'flow')
     : [];
   const online = devices.filter((d) => d.connectionStatus === 'online');
   const flowValues = online.map((d) => d.flow?.flowRate).filter((v) => v != null);

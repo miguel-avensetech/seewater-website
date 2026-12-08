@@ -77,13 +77,16 @@ router.get(
 
 const measureSchema = z.object({
   minutes: z.coerce.number().int().min(5).max(1440).default(60),
-  // Seconds to record the live value (Realtime Database, every ~3 s) when there are
-  // not enough stored readings yet.
+  // Seconds to record the live value (Realtime Database; the ESP32 writes it every 10 s)
+  // when there are not enough stored readings yet.
   // Kept under 30 s: the admin site proxies /api through Next.js, which times out at 30 s.
-  liveSeconds: z.coerce.number().int().min(15).max(28).default(18),
+  liveSeconds: z.coerce.number().int().min(15).max(28).default(25),
 });
 
 const MIN_SAMPLES = 5;
+// The ESP32 writes its live value every 10 s (LIVE_EVERY_MS), and the server's own mirror
+// updates can briefly put an older time back, so "fresh" allows a few intervals.
+const LIVE_FRESH_MS = 35000;
 const MIN_RANGE = 5; // units (0–1023)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -139,11 +142,11 @@ router.post(
       const reporting = primarySensor(siblings, 'vibration', device?.activePiezoSensorId);
       const live = await readLiveDevice(sensor.deviceId);
       // Only live values tagged with THIS sensor's id count, so sensors never mix.
-      const liveFresh = live?.vibrationSensorId === sensor.id && live?.vibrationReadingAt && Date.now() - Date.parse(live.vibrationReadingAt) < 15000;
+      const liveFresh = live?.vibrationSensorId === sensor.id && live?.vibrationReadingAt && Date.now() - Date.parse(live.vibrationReadingAt) < LIVE_FRESH_MS;
       if (reporting?.id !== sensor.id || !liveFresh) {
         const hint = reporting && reporting.id !== sensor.id
           ? ` ${sensorLabel(reporting)} is the active sensor. Click "Make active" on ${sensorLabel(sensor)}, wait ~15 s, then try again.`
-          : ' The device is not sending live vibration data for this sensor yet (it switches within ~15 s of being made active). Make sure it is powered and online, then try again.';
+          : ' The device is not sending live vibration data for this sensor yet (it sends one every 10 s, and needs about 20 s after power-up). Make sure it is powered and online, then try again.';
         throw badRequest(`No vibration data from ${sensorLabel(sensor)} yet.${hint}`);
       }
       // Water use is measured by the house's flow sensor (usually on the main unit).
@@ -153,12 +156,14 @@ router.post(
       }
       const samples = await sampleLive(sensor.deviceId, sensor.id, liveSeconds);
       const noFlow = samples.filter((x) => !(x.flowRate != null && x.flowRate >= settings.leakMinFlowLpm));
-      quiet = noFlow.map((x) => x.level);
-      excludedWhileFlowing = samples.length - noFlow.length;
+      // Live values come only every 10 s, so the quiet stored readings of the window count too.
+      const stored = quiet.length;
+      quiet = [...quiet, ...noFlow.map((x) => x.level)];
+      excludedWhileFlowing += samples.length - noFlow.length;
       source = 'live';
       windowLabel = { windowMinutes: Math.round((liveSeconds / 60) * 10) / 10, windowSeconds: liveSeconds };
       if (quiet.length < MIN_SAMPLES) {
-        throw badRequest(`Only ${quiet.length} live readings arrived in ${liveSeconds} s (need at least ${MIN_SAMPLES}). Check the device's Wi-Fi, then try again.`);
+        throw badRequest(`Only ${quiet.length} readings so far (${noFlow.length} live in ${liveSeconds} s + ${stored} stored; need ${MIN_SAMPLES}). The unit stores one reading a minute — keep it powered for a few minutes, then try again.`);
       }
     }
 

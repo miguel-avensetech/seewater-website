@@ -19,7 +19,7 @@ const LiveContext = createContext({ live: false, connected: {}, versions: {}, sn
 export function LiveProvider({ children }) {
   const [versions, setVersions] = useState({});
   const [connected, setConnected] = useState({});
-  const [snapshot, setSnapshot] = useState({ devices: null, alerts: null });
+  const [snapshot, setSnapshot] = useState({ devices: null, units: null, alerts: null });
 
   useEffect(() => {
     if (!firebaseConfigured) return undefined;
@@ -73,6 +73,15 @@ export function LiveProvider({ children }) {
             else bump('devices', 'readings');
           },
           () => fail('devices', 'readings'),
+        ),
+      );
+      // Boards without an activation code write to /live/units/{MAC}; a registered device
+      // with that MAC shows their live values (matched through live/devices/{id}/macKey).
+      unsubs.push(
+        onValue(
+          ref(rtdb, 'live/units'),
+          (snap) => setSnapshot((s) => ({ ...s, units: snap.val() ?? {} })),
+          () => {},
         ),
       );
       let firstAlerts = true;

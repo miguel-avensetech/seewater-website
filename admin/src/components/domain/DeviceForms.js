@@ -80,7 +80,7 @@ export function DeviceFormModal({ open, device, onClose, onSaved }) {
           <Select label="Device type" options={DEVICE_TYPES} {...form.bind('deviceType')} />
           <Input label="MAC address" placeholder="24:6F:28:AA:BB:CC" hint="Optional — locks activation to this hardware" {...form.bind('macAddress')} />
         </div>
-        <Select label="Household" placeholder="Not assigned yet" options={houseOptions} {...form.bind('houseId')} hint="Devices must be assigned before they can report readings." />
+        <Select label="Household" placeholder="Not assigned yet" options={houseOptions} {...form.bind('houseId')} hint="Leave unassigned to share it with every homeowner (Settings → Shared devices). A chosen household makes it private to that homeowner." />
 
         {!editing && (
           <fieldset className="space-y-3 rounded-lg border border-line p-4">

@@ -12,6 +12,7 @@ import { hashKey, requireDevice, requireDeviceCached } from '../middleware/devic
 import { pushLiveReading } from '../services/live.js';
 import { logDevice, logSystem } from '../services/activity.js';
 import { ingestReadings, recordHeartbeat } from '../services/ingest.js';
+import { shareIfUnassigned } from '../services/sharing.js';
 import { acknowledgeValveCommand } from '../services/valves.js';
 import { markCodeUsed, resolveActivationCode } from '../services/activationCodes.js';
 import { deviceConfig } from '../services/deviceConfig.js';
@@ -57,7 +58,7 @@ async function activate(data, res) {
     }
 
     const deviceKey = crypto.randomBytes(32).toString('base64url');
-    await db.update(C.devices, device.id, {
+    const activated = await db.update(C.devices, device.id, {
       activationStatus: 'activated',
       activatedAt: nowIso(),
       deviceKeyHash: hashKey(deviceKey),
@@ -66,6 +67,7 @@ async function activate(data, res) {
       ...(data.firmwareVersion && { firmwareVersion: data.firmwareVersion }),
     });
     await markCodeUsed(data.activationCode, 'hardware');
+    await shareIfUnassigned(activated);
     const [sensors, valves] = await Promise.all([
       db.list(C.sensors, { where: [['deviceId', '==', device.id]] }),
       db.list(C.valves, { where: [['deviceId', '==', device.id]] }),
@@ -119,6 +121,9 @@ const heartbeatSchema = z.object({
   firmwareVersion: z.string().trim().max(50).optional(),
   signalStrength: z.number().min(-120).max(0).optional(),
   batteryLevel: z.number().min(0).max(100).optional(),
+  // Units with a flow sensor/valve: is the Arduino Uno answering, and its valve state.
+  controllerConnected: z.boolean().optional(),
+  valveState: z.enum(['open', 'closed']).optional(),
   // config.version from GET /commands, once the device has applied it.
   configVersion: z.string().trim().max(40).optional(),
 });

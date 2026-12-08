@@ -2,8 +2,9 @@ import crypto from 'node:crypto';
 import { db, C } from '../db/index.js';
 import { conflict, notFound } from '../lib/errors.js';
 import { nowIso } from '../lib/time.js';
+import { ttlCache } from '../lib/ttlCache.js';
 import { logDevice, logSystem } from './activity.js';
-import { notifyHouseOwner } from './notify.js';
+import { notifyHousehold } from './notify.js';
 
 // Valve state model:
 //   status            — last state reported by the device: open | closed | unknown
@@ -20,12 +21,25 @@ const ACTOR_LABEL = { admin: 'Administrator', homeowner: 'Homeowner', automatic:
 export async function requestValveCommand({ valveId, action, reason, actor, actorType = 'homeowner', emergency = false }) {
   const valve = await db.get(C.valves, valveId);
   if (!valve) throw notFound('Valve');
-  if (valve.commandStatus === 'pending') {
-    throw conflict('A command is already waiting for the device to respond.');
-  }
 
   const target = action === 'close' ? 'closed' : 'open';
   const at = nowIso();
+  const commandId = crypto.randomUUID();
+
+  // Several people can control the same valve: only one command may be waiting at a time.
+  const updated = await db.updateIf(C.valves, valveId, (v) => v.commandStatus !== 'pending', {
+    commandId,
+    requestedState: target,
+    commandStatus: 'pending',
+    requestedAt: at,
+    requestedBy: actor?.id ?? null,
+    requestedByType: actorType,
+    requestReason: reason || null,
+    controlType: actorType === 'automatic' ? 'automatic' : 'manual',
+    lastUpdated: at,
+  });
+  if (!updated) throw conflict('A command is already waiting for the device to respond.');
+
   const command = await db.create(C.valveCommands, {
     valveId,
     deviceId: valve.deviceId,
@@ -41,19 +55,7 @@ export async function requestValveCommand({ valveId, action, reason, actor, acto
     requestedAt: at,
     respondedAt: null,
     positionConfirmed: false,
-  });
-
-  const updated = await db.update(C.valves, valveId, {
-    commandId: command.id,
-    requestedState: target,
-    commandStatus: 'pending',
-    requestedAt: at,
-    requestedBy: actor?.id ?? null,
-    requestedByType: actorType,
-    requestReason: reason || null,
-    controlType: actorType === 'automatic' ? 'automatic' : 'manual',
-    lastUpdated: at,
-  });
+  }, commandId);
 
   const device = await db.get(C.devices, valve.deviceId);
   const source = device?.isSimulated ? 'simulated' : 'device';
@@ -72,7 +74,7 @@ export async function requestValveCommand({ valveId, action, reason, actor, acto
 
   // Keep the homeowner informed about commands they did not send themselves.
   if (actorType !== 'homeowner') {
-    await notifyHouseOwner(valve.houseId, {
+    await notifyHousehold(valve.houseId, {
       title: action === 'close' ? 'Water shutoff requested' : 'Water restore requested',
       message: `${ACTOR_LABEL[actorType]} sent a command to ${action === 'close' ? 'close' : 'open'} your water valve. Waiting for your SeeWater device to respond.`,
       notificationType: 'valve',
@@ -100,13 +102,14 @@ export async function acknowledgeValveCommand({ valve, commandId, state, success
   const patch = success
     ? { status: state, commandStatus: 'acknowledged', positionConfirmed: Boolean(positionConfirmed), acknowledgedAt: at, lastUpdated: at }
     : { commandStatus: 'failed', failureReason: message || 'Device reported failure', lastUpdated: at };
-  const updated = await db.update(C.valves, valve.id, patch);
   await db.update(C.valveCommands, commandId, {
     status: success ? 'acknowledged' : 'failed',
     positionConfirmed: success && Boolean(positionConfirmed),
     respondedAt: at,
     failureReason: success ? null : patch.failureReason,
   });
+  // Last, so lastUpdated tells readers the history above changed too.
+  const updated = await db.update(C.valves, valve.id, patch);
 
   const device = await db.get(C.devices, valve.deviceId);
   const source = device?.isSimulated ? 'simulated' : 'device';
@@ -123,7 +126,7 @@ export async function acknowledgeValveCommand({ valve, commandId, state, success
     source,
   });
   await logDevice({ deviceId: valve.deviceId, eventType: success ? 'valve_acknowledged' : 'valve_failed', description, status: success ? 'success' : 'error', source });
-  await notifyHouseOwner(valve.houseId, {
+  await notifyHousehold(valve.houseId, {
     title: success ? (state === 'closed' ? 'Water valve closed' : 'Water valve opened') : 'Valve command failed',
     message: success
       ? `Your SeeWater device reported the valve as ${state}.${positionConfirmed ? '' : ' The physical valve position is not independently verified.'}`
@@ -134,7 +137,11 @@ export async function acknowledgeValveCommand({ valve, commandId, state, success
   return updated;
 }
 
-export async function recentValveCommands(valveId, limit = 10) {
-  const rows = await db.list(C.valveCommands, { where: [['valveId', '==', valveId]] });
-  return rows.sort((a, b) => b.requestedAt.localeCompare(a.requestedAt)).slice(0, limit);
+// The valve screen polls every 5 s; the history is re-read only when the valve changed.
+const commandCache = ttlCache(process.env.NODE_ENV === 'test' ? -1 : 15000);
+
+export async function recentValveCommands(valve, limit = 10) {
+  const key = [valve.id, valve.commandStatus, valve.requestedAt, valve.lastUpdated].join('|');
+  const rows = commandCache.get(key) ?? commandCache.set(key, await db.list(C.valveCommands, { where: [['valveId', '==', valve.id]] }));
+  return [...rows].sort((a, b) => b.requestedAt.localeCompare(a.requestedAt)).slice(0, limit);
 }

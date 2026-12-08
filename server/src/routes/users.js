@@ -194,7 +194,7 @@ housesRouter.get(
     const [houses, users] = await Promise.all([db.list(C.houses), db.list(C.users)]);
     const userById = new Map(users.map((u) => [u.id, u]));
     if (req.query.page === undefined) {
-      return res.json({ items: houses.map((h) => ({ ...h, ownerName: userById.get(h.userId)?.fullName ?? null })).sort((a, b) => a.houseName.localeCompare(b.houseName)) });
+      return res.json({ items: houses.map((h) => ({ ...h, ownerName: userById.get(h.userId)?.fullName ?? (h.shared ? 'All homeowners' : null) })).sort((a, b) => a.houseName.localeCompare(b.houseName)) });
     }
 
     const q = parse(housesListSchema, req.query);
@@ -211,7 +211,7 @@ housesRouter.get(
       const own = devices.filter((d) => d.houseId === h.id).map(withStatus);
       return {
         ...h,
-        ownerName: owner?.fullName ?? null,
+        ownerName: owner?.fullName ?? (h.shared ? 'All homeowners' : null),
         ownerEmail: owner?.email ?? null,
         deviceCount: own.length,
         devicesOnline: own.filter((d) => d.connectionStatus === 'online').length,

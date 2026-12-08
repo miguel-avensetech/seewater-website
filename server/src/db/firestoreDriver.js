@@ -51,6 +51,17 @@ export function createFirestoreDriver() {
       return { id, ...snap.data(), ...patch };
     },
 
+    // Updates only if `ok(doc)` still holds (transaction); null when it doesn't.
+    async updateIf(collection, id, ok, patch) {
+      const ref = db.collection(collection).doc(id);
+      return db.runTransaction(async (tx) => {
+        const doc = toDoc(await tx.get(ref));
+        if (!doc || !ok(doc)) return null;
+        tx.update(ref, patch);
+        return { ...doc, ...patch };
+      });
+    },
+
     async remove(collection, id) {
       const ref = db.collection(collection).doc(id);
       const snap = await ref.get();

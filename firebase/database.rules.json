@@ -53,6 +53,23 @@
           }
         }
       },
+      "units": {
+        ".read": "auth != null && auth.token.role === 'admin'",
+        "$mac": {
+          ".write": "auth != null && auth.provider === 'anonymous' && $mac.matches(/^[0-9A-F]{12}$/) && (!data.exists() || data.child('uid').val() === auth.uid || data.child('liveAtMs').val() < now - 600000)",
+          ".validate": "newData.hasChildren(['uid', 'liveAtMs']) && newData.child('uid').val() === auth.uid",
+          "uid": { ".validate": "newData.isString() && newData.val().length <= 128" },
+          "liveAtMs": { ".validate": "newData.isNumber() && newData.val() === now" },
+          "liveAt": { ".validate": "newData.isString() && newData.val().length < 40" },
+          "vibrationLevel": { ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 1023" },
+          "rssi": { ".validate": "newData.isNumber() && newData.val() >= -120 && newData.val() <= 0" },
+          "firmwareVersion": { ".validate": "newData.isString() && newData.val().length <= 50" },
+          "flowRate": { ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 500" },
+          "valveState": { ".validate": "newData.isString() && (newData.val() === 'open' || newData.val() === 'closed')" },
+          "controllerConnected": { ".validate": "newData.isBoolean()" },
+          "$other": { ".validate": false }
+        }
+      },
       "alerts": {
         ".read": "auth != null && auth.token.role === 'admin'",
         "$alertId": {

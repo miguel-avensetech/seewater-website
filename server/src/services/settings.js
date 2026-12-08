@@ -1,3 +1,4 @@
+import { config } from '../config.js';
 import { db, C } from '../db/index.js';
 
 // System-wide defaults. Units: flow in L/min, usage in liters, vibration in the
@@ -12,6 +13,8 @@ export const DEFAULT_SETTINGS = {
   dailyUsageWarningLiters: 1000,
   alertCooldownMinutes: 15,
   autoShutoffOnCriticalLeak: false,
+  // Every homeowner can use the devices not assigned to a private household (services/sharing.js).
+  sharedDevicesEnabled: config.sharedDevicesDefault,
 };
 
 export async function getSettings() {

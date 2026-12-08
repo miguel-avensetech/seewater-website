@@ -2,6 +2,7 @@ import express from 'express';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
 import { requireAdmin } from './middleware/auth.js';
+import { withLiveSeen } from './services/liveSeen.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import authRoutes from './routes/auth.js';
 import dashboardRoutes from './routes/dashboard.js';
@@ -41,6 +42,9 @@ export function createApp({ before } = {}) {
   app.use('/api/device-api', deviceApiRoutes);
 
   // Address lists (public: the registration screen needs them before sign-in).
+  // Status checks below count units that report straight to Firebase (services/liveSeen.js).
+  app.use(['/api/mobile', '/api/auth', '/api/dashboard', '/api/monitoring', '/api/users', '/api/houses', '/api/devices', '/api/calibration', '/api/vibration', '/api/alerts', '/api/valves'], withLiveSeen);
+
   app.use('/api/places', placeRoutes);
 
   // Homeowner mobile app API (bearer-token auth, own audience).

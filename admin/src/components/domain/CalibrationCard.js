@@ -207,9 +207,40 @@ function useLivePiezo(deviceId, reporting, sensorId) {
   // This sensor's own live entry (/live/devices/{id}/piezos/Piezo-A) — never another sensor's.
   const all = reporting ? snapshot.devices?.[deviceId]?.piezos ?? {} : {};
   const p = Object.values(all).find((x) => x?.sensorId === sensorId) ?? all[sensorId] ?? null;
+  // A board without an activation code reports to /live/units/{MAC} (its one piezo).
+  const unit = reporting ? unitOf(snapshot, deviceId) : null;
+  const unitAt = Number(unit?.liveAtMs) || 0;
+  if (unit?.vibrationLevel != null && unitAt > (Date.parse(p?.readingAt ?? '') || 0)) {
+    return { level: unit.vibrationLevel, at: new Date(unitAt).toISOString(), fresh: Date.now() - unitAt < 15000 };
+  }
   if (p?.level == null || !p.readingAt) return null;
   const fresh = Date.now() - Date.parse(p.readingAt) < 15000;
   return { level: p.level, at: p.readingAt, fresh };
+}
+
+const unitOf = (snapshot, deviceId) => {
+  const key = snapshot.devices?.[deviceId]?.macKey;
+  return key ? snapshot.units?.[key] ?? null : null;
+};
+
+// Live flow (L/min) of the unit with the flow sensor: its own live entry, or its board's
+// /live/units entry while it has no activation code. Null when nothing fresh.
+function useLiveFlow(deviceId) {
+  const { snapshot } = useLiveStatus();
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => tick((n) => n + 1), 3000);
+    return () => clearInterval(id);
+  }, []);
+  if (!deviceId) return null;
+  const d = snapshot.devices?.[deviceId];
+  const unit = unitOf(snapshot, deviceId);
+  const candidates = [
+    d?.flowRate != null && { value: d.flowRate, at: Date.parse(d.flowReadingAt ?? '') || 0 },
+    unit?.flowRate != null && { value: unit.flowRate, at: Number(unit.liveAtMs) || 0 },
+  ].filter(Boolean);
+  const best = candidates.sort((a, b) => b.at - a.at)[0];
+  return best && Date.now() - best.at < 30000 ? best.value : null;
 }
 
 // Green → yellow → red status of a piezo reading against its levels.
@@ -449,7 +480,8 @@ function AddPiezo({ devices, piezos, existing, nextCode, onSaved }) {
   );
 }
 
-function FlowSection({ flow, canEdit, onSaved }) {
+function FlowSection({ flow, deviceId, canEdit, onSaved }) {
+  const liveFlow = useLiveFlow(deviceId);
   const initial = { factor: flow.calibrationFactor, warning: flow.threshold?.warningLevel ?? '', critical: flow.threshold?.criticalLevel ?? '' };
   const [v, setV] = useState(initial);
   const [test, setTest] = useState(null); // null | { liters, minutes } while the bucket test form is open
@@ -514,7 +546,7 @@ function FlowSection({ flow, canEdit, onSaved }) {
       <Gauge
         label="Water flow, latest"
         unit="L/min"
-        value={flow.stats.now}
+        value={liveFlow ?? flow.stats.now}
         peak={flow.stats.peak}
         zones={[[num(v.warning), CHART.ok], [num(v.critical), CHART.yellow], [null, CHART.crit]]}
         calibrated={['calibrated', 'due'].includes(flow.calibrationStatus)}
@@ -618,7 +650,7 @@ export function CalibrationDetails({ row, hours, onSaved }) {
           Sensors · main line {flow ? 1 : 0} · piezo {piezos.length}
         </p>
         <div className="grid gap-4 lg:grid-cols-2">
-          {flow ? <FlowSection flow={flow} canEdit={canEdit} onSaved={onSaved} /> : null}
+          {flow ? <FlowSection flow={flow} deviceId={row.flowDeviceId ?? row.device.id} canEdit={canEdit} onSaved={onSaved} /> : null}
           {piezos.map((p) => {
             const unitId = p.deviceId ?? row.device.id;
             return (

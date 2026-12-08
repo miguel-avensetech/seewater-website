@@ -3,6 +3,7 @@ import { asyncHandler } from '../lib/errors.js';
 import { parse, z } from '../lib/validate.js';
 import { requireRole } from '../middleware/auth.js';
 import { logSystem } from '../services/activity.js';
+import { applySharing } from '../services/sharing.js';
 import { getSettings, saveSettings } from '../services/settings.js';
 
 const router = Router();
@@ -18,6 +19,7 @@ const schema = z
     dailyUsageWarningLiters: z.coerce.number().int().min(50).max(100000),
     alertCooldownMinutes: z.coerce.number().int().min(1).max(1440),
     autoShutoffOnCriticalLeak: z.boolean(),
+    sharedDevicesEnabled: z.boolean().optional(),
   })
   .refine((d) => d.highFlowCriticalLpm > d.highFlowWarningLpm, { path: ['highFlowCriticalLpm'], message: 'Must be above the warning level' });
 
@@ -30,6 +32,7 @@ router.patch(
     const before = await getSettings();
     const data = parse(schema, req.body);
     const saved = await saveSettings(data, req.admin);
+    if (data.sharedDevicesEnabled !== undefined) await applySharing(data.sharedDevicesEnabled);
     const changed = Object.keys(data).filter((k) => data[k] !== before[k]);
     if (changed.length) {
       await logSystem({ category: 'system_update', action: 'settings_updated', description: `System settings changed: ${changed.join(', ')}`, status: 'info', actor: req.admin });

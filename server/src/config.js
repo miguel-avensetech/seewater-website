@@ -65,6 +65,9 @@ export const config = {
   pushEnabled: env.PUSH_ENABLED !== 'false' && env.NODE_ENV !== 'test',
   expoAccessToken: env.EXPO_ACCESS_TOKEN,
 
+  // Default for the admin setting "share unassigned devices with every homeowner".
+  sharedDevicesDefault: env.SHARED_DEVICES !== 'false',
+
   // A device is considered connected if it reported within this window.
   deviceOnlineWindowMinutes: Number(env.DEVICE_ONLINE_WINDOW_MINUTES || 5),
 };

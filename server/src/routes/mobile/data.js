@@ -8,6 +8,8 @@ import { paginate } from '../../lib/paginate.js';
 import { logDevice, logSystem, logUserManagement } from '../../services/activity.js';
 import { deviceSnapshots, homeOverview, continuousFlowMinutes, interruptionsForUser } from '../../services/homeownerViews.js';
 import { ownedScope } from '../../services/homeowners.js';
+import { recentDeviceLogs, recentReadings } from '../../services/recent.js';
+import { SHARED_HOUSE_ID, assignToSharedHouse } from '../../services/sharing.js';
 import { getSettings } from '../../services/settings.js';
 import { DEFAULT_RANGE_DAYS, loadDailyUsage, usageReport } from '../../services/usage.js';
 import { computeCharge, LITERS_PER_M3, withRateStatus } from '../rates.js';
@@ -55,6 +57,19 @@ router.post(
   asyncHandler(async (req, res) => {
     const { activationCode, address } = parse(linkSchema, req.body);
     const invalid = () => badRequest('Please correct the highlighted fields.', { fields: { activationCode: 'This activation code is not valid. Check it and try again.' } });
+    // Shared devices: any homeowner may enter the code; it is never used up and the unit
+    // stays available to everyone.
+    if ((await getSettings()).sharedDevicesEnabled) {
+      const record = await db.get(C.activationCodes, activationCode);
+      const unit = record && record.status !== 'revoked' ? await db.get(C.devices, record.deviceId) : null;
+      const alreadyShared = unit?.houseId === SHARED_HOUSE_ID;
+      const shareable = unit && !unit.houseId && !unit.isSimulated && unit.activationStatus !== 'deactivated' && Date.parse(record.expiresAt) > Date.now();
+      if (alreadyShared || shareable) {
+        await assignToSharedHouse(unit);
+        const snapshots = await deviceSnapshots(await ownedScope(req.user.id), await getSettings());
+        return res.status(201).json({ device: snapshots.find((d) => d.id === unit.id) });
+      }
+    }
     const { device, error } = await resolveActivationCode(activationCode, 'homeowner');
     if (error === 'used') {
       const record = await db.get(C.activationCodes, activationCode);
@@ -70,7 +85,7 @@ router.post(
       throw forbidden('This device is registered to a different household. Please contact MCWD to have it reassigned.');
     }
     if (!house) {
-      house = req.scope.houses[0];
+      house = req.scope.ownHouses[0];
       if (!house) {
         const addr = address || req.user.address;
         if (!addr || addr.length < 5) throw badRequest('Please correct the highlighted fields.', { fields: { address: 'Enter the address where the device is installed' } });
@@ -104,8 +119,8 @@ router.get(
     const since = new Date(Date.now() - Math.max(minutes, 180) * 60000).toISOString();
     const [devices, readings, logs] = await Promise.all([
       deviceSnapshots(req.scope, settings),
-      req.scope.devices.length ? db.list(C.sensorReadings, { where: [['recordedAt', '>=', since]], orderBy: ['recordedAt', 'asc'] }) : [],
-      req.scope.devices.length ? db.list(C.deviceLogs, { orderBy: ['loggedAt', 'desc'], limit: 400 }) : [],
+      req.scope.devices.length ? recentReadings(since) : [],
+      req.scope.devices.length ? recentDeviceLogs() : [],
     ]);
     const own = readings.filter((r) => req.scope.ownsDevice(r.deviceId));
     const windowStart = new Date(Date.now() - minutes * 60000).toISOString();
@@ -275,7 +290,7 @@ router.get(
   '/announcements',
   asyncHandler(async (req, res) => {
     const published = await db.list(C.announcements, { where: [['status', '==', 'published']] });
-    const areas = [req.user.address, ...req.scope.houses.map((h) => h.address)].filter(Boolean).join(' ').toLowerCase();
+    const areas = [req.user.address, ...req.scope.ownHouses.map((h) => h.address)].filter(Boolean).join(' ').toLowerCase();
     const visible = published.filter((a) => a.audience === 'all_users' || (a.audienceArea && a.audienceArea.toLowerCase().split(/[,;]/).some((t) => t.trim() && areas.includes(t.trim()))));
     res.json({
       items: visible
@@ -366,7 +381,8 @@ router.get(
           ...d.valve,
           device: { id: d.id, deviceName: d.deviceName, connectionStatus: d.connectionStatus, lastOnline: d.lastOnline, isSimulated: d.isSimulated, house: d.house },
           currentFlowRate: d.flow?.flowRate ?? null,
-          commands: (await recentValveCommands(d.valve.id, 10)).map(({ id, action, emergency, requestedByType, requestedByName, status, requestedAt, respondedAt, positionConfirmed, failureReason }) => ({
+          commands: (await recentValveCommands(d.valve, 10)).map(({ id, action, emergency, requestedByType, requestedById, requestedByName, status, requestedAt, respondedAt, positionConfirmed, failureReason }) => ({
+            mine: requestedByType === 'homeowner' && requestedById === req.user.id,
             id, action, emergency, requestedByType, requestedByName: requestedByType === 'admin' ? 'MCWD administrator' : requestedByName, status, requestedAt, respondedAt, positionConfirmed, failureReason,
           })),
         })),

@@ -27,7 +27,7 @@ export async function loadLookups() {
         houseName: house?.houseName ?? null,
         address: house?.address ?? null,
         ownerId: owner?.id ?? null,
-        ownerName: owner?.fullName ?? null,
+        ownerName: owner?.fullName ?? (house?.shared ? 'All homeowners' : null),
       };
     },
     deviceName: (id) => deviceById.get(id)?.deviceName ?? null,

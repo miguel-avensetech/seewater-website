@@ -67,6 +67,12 @@ export function createLocalDriver({ file }) {
       return { id, ...clone(bucket(collection)[id]) };
     },
 
+    async updateIf(collection, id, ok, patch) {
+      const existing = bucket(collection)[id];
+      if (!existing || !ok({ id, ...existing })) return null;
+      return this.update(collection, id, patch);
+    },
+
     async remove(collection, id) {
       const existed = Boolean(bucket(collection)[id]);
       delete bucket(collection)[id];
