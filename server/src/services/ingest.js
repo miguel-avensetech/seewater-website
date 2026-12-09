@@ -7,7 +7,7 @@ import { getSettings } from './settings.js';
 import { primarySensor } from '../lib/sensors.js';
 import { classifyFlow, getThresholdProfile, getVibrationBaseline, vibrationLimit } from './thresholds.js';
 import { requestValveCommand } from './valves.js';
-import { notifyHousehold } from './notify.js';
+import { notifyHousehold, notifyUser } from './notify.js';
 import { shareIfUnassigned } from './sharing.js';
 import { checkDailyUsageLimit } from './usageLimit.js';
 import { completeFirmwareFromHeartbeat } from './firmware.js';
@@ -23,21 +23,6 @@ async function syncValveState(device, state) {
   if (!valve || valve.commandStatus === 'pending' || valve.status === state) return;
   await db.update(C.valves, valve.id, { status: state, positionConfirmed: false, lastUpdated: nowIso() });
   await logDevice({ deviceId: device.id, eventType: 'valve_state_reported', description: `Valve controller reports the valve ${state} (was ${valve.status ?? 'unknown'})`, status: 'info', source: sourceOf(device) });
-}
-
-// The valve has no position switch; the flow sensor in the same line verifies it. Water
-// passing while it is open confirms "open"; water passing while it is closed means it
-// did not shut (position no longer verified).
-async function verifyValveByFlow(device, flowRate) {
-  const [valve] = await db.list(C.valves, { where: [['deviceId', '==', device.id]] });
-  if (!valve || valve.commandStatus === 'pending') return;
-  const flowing = flowRate >= 0.3;
-  if (valve.status === 'open' && flowing && !valve.positionConfirmed) {
-    await db.update(C.valves, valve.id, { positionConfirmed: true, positionVerifiedAt: nowIso(), lastUpdated: nowIso() });
-  } else if (valve.status === 'closed' && flowing && valve.positionConfirmed) {
-    await db.update(C.valves, valve.id, { positionConfirmed: false, lastUpdated: nowIso() });
-    await logDevice({ deviceId: device.id, eventType: 'valve_flow_mismatch', description: `Water flowing (${flowRate.toFixed(1)} L/min) while the valve is closed`, status: 'warning', source: sourceOf(device) });
-  }
 }
 
 export async function recordHeartbeat(device, { firmwareVersion, signalStrength, batteryLevel, configVersion, controllerConnected, valveState }) {
@@ -82,8 +67,11 @@ export async function recordHeartbeat(device, { firmwareVersion, signalStrength,
   }
 }
 
-async function addToDailyUsage({ houseId, sensorId, liters, flowRate, at, source }) {
-  const id = `${houseId}_${dayKey(at)}_${source}`;
+// Litres are kept per user: the device's active user gets their own daily total.
+export const usageDocId = (houseId, day, source, userId) => `${houseId}_${day}_${source}${userId ? `_${userId}` : ''}`;
+
+async function addToDailyUsage({ houseId, userId, sensorId, liters, flowRate, at, source }) {
+  const id = usageDocId(houseId, dayKey(at), source, userId);
   const existing = await db.get(C.waterUsage, id);
   if (existing) {
     await db.update(C.waterUsage, id, {
@@ -96,10 +84,75 @@ async function addToDailyUsage({ houseId, sensorId, liters, flowRate, at, source
   } else {
     await db.create(
       C.waterUsage,
-      { houseId, sensorId, date: dayKey(at), litersUsed: liters, peakFlowRate: flowRate ?? 0, flowRateSum: flowRate ?? 0, readingsCount: 1, source, recordedAt: at },
+      { houseId, userId: userId ?? null, sensorId, date: dayKey(at), litersUsed: liters, peakFlowRate: flowRate ?? 0, flowRateSum: flowRate ?? 0, readingsCount: 1, source, recordedAt: at },
       id,
     );
   }
+}
+
+// ---------- Continuous flow: "Are you using water?" ----------
+// Water running without a break for CONTINUOUS_FLOW_MINUTES makes the app ask the household
+// whether someone is using water. "Yes" closes the question (asked again after another
+// REASK_MINUTES of the same run); "No" turns it into a possible-leak alert.
+export const CONTINUOUS_FLOW_MINUTES = Number(process.env.CONTINUOUS_FLOW_MINUTES || 30);
+const REASK_MINUTES = 60;
+
+async function checkContinuousFlow({ sensor, device, flowRate, at, settings }) {
+  const flowing = flowRate >= (settings.leakMinFlowLpm ?? 0.3);
+  const runStart = flowing ? sensor.flowRunStartedAt ?? at : null;
+  if (runStart !== (sensor.flowRunStartedAt ?? null)) {
+    await db.update(C.sensors, sensor.id, { flowRunStartedAt: runStart });
+    sensor.flowRunStartedAt = runStart;
+  }
+  if (!runStart) return null;
+  const minutes = (Date.parse(at) - Date.parse(runStart)) / 60000;
+  if (minutes < CONTINUOUS_FLOW_MINUTES) return null;
+  // Already asked during this run: wait for the answer, or REASK_MINUTES after a "yes".
+  const lastAsk = sensor.flowQuestionAt && sensor.flowQuestionAt >= runStart ? sensor.flowQuestionAt : null;
+  if (lastAsk) {
+    const open = (await db.list(C.alerts, { where: [['sensorId', '==', sensor.id]] })).some((a) => a.alertType === 'continuous_flow' && a.alertStatus === 'open');
+    if (open || Date.now() - Date.parse(lastAsk) < REASK_MINUTES * 60000) return null;
+  }
+  await db.update(C.sensors, sensor.id, { flowQuestionAt: nowIso() });
+  sensor.flowQuestionAt = nowIso();
+  const mins = Math.round(minutes);
+  return raiseAlert({
+    sensor,
+    device,
+    alertType: 'continuous_flow',
+    severityLevel: 'warning',
+    description: `Water has been flowing without a break for ${mins} minutes (now ${flowRate.toFixed(1)} L/min). Is someone using water right now?`,
+    category: 'high_flow',
+    metrics: { flowRate, continuousMinutes: mins, flowStartedAt: runStart },
+  });
+}
+
+/** The household's answer to a continuous-flow question. "No" raises a possible leak. */
+export async function answerContinuousFlow(alert, usingWater, user) {
+  const at = nowIso();
+  const answer = usingWater ? 'using_water' : 'not_using_water';
+  await db.update(C.alerts, alert.id, { alertStatus: 'resolved', resolvedAt: at, homeownerAnswer: answer, answeredBy: user.id, answeredAt: at });
+  await logSystem({ category: 'high_flow', action: `continuous_flow_${answer}`, description: `${user.fullName}: ${usingWater ? 'someone is using water' : 'no one is using water'} (continuous flow alert)`, status: 'info', deviceId: alert.deviceId, houseId: alert.houseId });
+  if (usingWater) return { leakAlert: null };
+
+  const [sensor, device, settings] = await Promise.all([db.get(C.sensors, alert.sensorId), db.get(C.devices, alert.deviceId), getSettings()]);
+  const m = alert.metrics ?? {};
+  const leak = await raiseAlert({
+    sensor,
+    device,
+    alertType: 'possible_leak',
+    severityLevel: 'critical',
+    description: `Possible leak: water has been flowing for ${m.continuousMinutes ?? CONTINUOUS_FLOW_MINUTES}+ minutes${m.flowRate != null ? ` (${Number(m.flowRate).toFixed(1)} L/min)` : ''} and the household says no one is using water.`,
+    category: 'possible_leak',
+    metrics: { flowRate: m.flowRate ?? null, continuousMinutes: m.continuousMinutes ?? null, leakMinFlowRate: settings.leakMinFlowLpm, reportedByHomeowner: true },
+  });
+  if (settings.autoShutoffOnCriticalLeak) {
+    const valve = (await db.list(C.valves, { where: [['deviceId', '==', device.id]] }))[0] ?? (await db.list(C.valves, { where: [['houseId', '==', device.houseId]] }))[0];
+    if (valve && valve.commandStatus !== 'pending' && valve.status !== 'closed') {
+      await requestValveCommand({ valveId: valve.id, action: 'close', reason: `Automatic shutoff: alert ${leak.id}`, actorType: 'automatic', emergency: true });
+    }
+  }
+  return { leakAlert: leak };
 }
 
 async function hasRecentOpenAlert({ sensorId, alertType, cooldownMinutes }) {
@@ -114,6 +167,7 @@ async function raiseAlert({ sensor, device, alertType, severityLevel, descriptio
     sensorId: sensor.id,
     deviceId: device.id,
     houseId: device.houseId,
+    userId: device.activeUserId ?? null, // only the active user sees and is told about it
     alertType,
     possibleLeakArea,
     severityLevel,
@@ -125,12 +179,14 @@ async function raiseAlert({ sensor, device, alertType, severityLevel, descriptio
   });
   await logSystem({ category, action: `${alertType}_detected`, description, status: severityLevel, deviceId: device.id, houseId: device.houseId, source });
 
-  await notifyHousehold(device.houseId, {
+  const notice = {
     alertId: alert.id,
-    title: alertType === 'possible_leak' ? 'Possible leak detected' : 'High water flow detected',
+    title: alertType === 'possible_leak' ? 'Possible leak detected' : alertType === 'continuous_flow' ? 'Water running for 30+ minutes — are you using water?' : 'High water flow detected',
     message: description,
     notificationType: alertType,
-  });
+  };
+  if (device.activeUserId) await notifyUser(device.activeUserId, notice);
+  else await notifyHousehold(device.houseId, notice);
   return alert;
 }
 
@@ -187,6 +243,7 @@ export async function ingestReadings(device, allReadings) {
       sensorCode: sensor.sensorCode ?? null, // e.g. "Piezo-A" — each piezo's readings are labelled
       deviceId: device.id,
       houseId: device.houseId ?? null,
+      userId: device.activeUserId ?? null, // stored data is individual: the active user's
       readingType: sensor.sensorType,
       flowRate: r.flowRate ?? null,
       vibrationLevel: r.vibrationLevel ?? null,
@@ -207,9 +264,13 @@ export async function ingestReadings(device, allReadings) {
     if (!housed) continue; // stored only; usage/alerts start once the device is linked
 
     if (sensor.sensorType === 'flow') {
+      if (r.flowRate != null) {
+        const asked = await checkContinuousFlow({ sensor, device, flowRate: r.flowRate, at: recordedAt, settings });
+        if (asked) alerts.push(asked);
+      }
       if (r.waterUsage != null) {
-        await addToDailyUsage({ houseId: device.houseId, sensorId: sensor.id, liters: r.waterUsage, flowRate: r.flowRate, at: recordedAt, source });
-        await checkDailyUsageLimit(device.houseId, recordedAt);
+        await addToDailyUsage({ houseId: device.houseId, userId: device.activeUserId ?? null, sensorId: sensor.id, liters: r.waterUsage, flowRate: r.flowRate, at: recordedAt, source });
+        await checkDailyUsageLimit(device.houseId, recordedAt, device.activeUserId ?? null);
       }
       const profile = await getThresholdProfile(sensor, settings);
       const level = classifyFlow(r.flowRate, profile);
@@ -265,8 +326,6 @@ export async function ingestReadings(device, allReadings) {
       }
     }
   }
-
-  if (batchFlow != null) await verifyValveByFlow(device, batchFlow);
 
   if (device.connectionStatus !== 'online') await recordHeartbeat(device, {});
   else await db.update(C.devices, device.id, { lastOnline: nowIso() });

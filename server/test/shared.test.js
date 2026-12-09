@@ -12,6 +12,8 @@ import { issueActivationCode } from '../src/services/activationCodes.js';
 import { saveSettings } from '../src/services/settings.js';
 import { SHARED_HOUSE_ID, applySharing } from '../src/services/sharing.js';
 import { deleteHomeowner } from '../src/services/freshStart.js';
+import { usageDocId } from '../src/services/ingest.js';
+import { dayKey } from '../src/lib/time.js';
 
 let app;
 let ana;
@@ -32,6 +34,10 @@ const dev = (u) => ({
 async function addUser(fullName) {
   const user = await db.create(C.users, { fullName, email: `${fullName.toLowerCase()}@example.com`, address: 'Lahug, Cebu City', status: 'active', passwordHash: bcrypt.hashSync('Water12345', 4), tokenVersion: 0, createdAt: new Date().toISOString() });
   return { ...user, token: signHomeownerToken(user) };
+}
+async function link(u, d) {
+  const res = await as(u).post('/devices/link', { activationCode: d.code });
+  assert.equal(res.status, 201, JSON.stringify(res.body));
 }
 async function register(deviceName, sensors, withValve) {
   const d = await db.create(C.devices, { deviceName, deviceType: 'esp32_gateway', houseId: null, activationStatus: 'pending', connectionStatus: 'not_activated', lastOnline: null, isSimulated: false, registeredAt: new Date().toISOString() });
@@ -54,9 +60,17 @@ before(async () => {
   ben = await addUser('Ben');
   main = await activate(await register('Main unit', ['flow'], true));
   piezo = await activate(await register('Piezo-A', ['vibration'], false));
+  for (const u of [ana, ben]) for (const d of [main, piezo]) await link(u, d);
 });
 
-test('every homeowner sees every activated unit without entering a code', async () => {
+test('a new user has no unit until they link one with its activation code', async () => {
+  const fay = await addUser('Fay');
+  assert.equal((await as(fay).get('/devices')).body.items.length, 0);
+  assert.equal((await as(fay).get('/home')).body.hasDevice, false);
+  await link(fay, main);
+  assert.deepEqual((await as(fay).get('/devices')).body.items.map((d) => d.deviceName), ['Main unit']);
+  await db.update(C.users, fay.id, { linkedDeviceIds: [] }); // keep the rest of the file to Ana and Ben
+  await db.update(C.devices, main.id, { activeUserId: ana.id });
   for (const u of [ana, ben]) {
     const { body } = await as(u).get('/devices');
     assert.deepEqual(body.items.map((d) => d.deviceName).sort(), ['Main unit', 'Piezo-A']);
@@ -77,33 +91,59 @@ test('heartbeat: online, valve state known before any command, controller link r
   assert.equal(body.items[0].device.connectionStatus, 'online');
 });
 
-test('flow readings, usage and alerts reach all users', async () => {
+test('stored data is individual: only the active user gets litres, history and alerts', async () => {
   const flow = main.sensors[0].id;
+  const use = await as(ana).post(`/devices/${main.id}/use`);
+  assert.equal(use.status, 200, JSON.stringify(use.body));
+  assert.equal(use.body.device.activeForMe, true);
   const r = await dev(main).post('/readings', { readings: [{ sensorId: flow, flowRate: 30, waterUsage: 12 }] });
   assert.equal(r.status, 201, JSON.stringify(r.body));
-  for (const u of [ana, ben]) {
-    const { body } = await as(u).get('/home');
-    assert.equal(body.current.flowRate, 30);
-    assert.equal(body.usage.todayLiters, 12);
-    assert.equal(body.activeAlerts[0].alertType, 'high_flow');
-    assert.equal(body.unreadCount, 1);
-  }
-  const mon = await as(ben).get('/monitoring');
-  assert.equal(mon.body.readings.length, 1);
+  const a = (await as(ana).get('/home')).body;
+  assert.equal(a.current.flowRate, 30);
+  assert.equal(a.usage.todayLiters, 12);
+  assert.equal(a.activeAlerts[0].alertType, 'high_flow');
+  assert.equal(a.unreadCount, 1);
+  const b = (await as(ben).get('/home')).body;
+  assert.equal(b.current.flowRate, 30, 'live flow is still visible to everyone');
+  assert.equal(b.usage.todayLiters, 0);
+  assert.equal(b.activeAlerts.length, 0);
+  assert.equal(b.unreadCount, 0);
+  assert.equal(b.devices.find((d) => d.id === main.id).activeUserName, 'Ana');
+  assert.equal((await as(ana).get('/monitoring')).body.readings.length, 1);
+  assert.equal((await as(ben).get('/monitoring')).body.readings.length, 0);
 });
 
-test('a user added later has access at once', async () => {
+test('taking over a unit: new data goes to the new user, old data stays with the old one', async () => {
+  const flow = main.sensors[0].id;
+  await as(ben).post(`/devices/${main.id}/use`);
+  await dev(main).post('/readings', { readings: [{ sensorId: flow, flowRate: 3, waterUsage: 5 }] });
+  assert.equal((await as(ana).get('/home')).body.usage.todayLiters, 12);
+  assert.equal((await as(ben).get('/home')).body.usage.todayLiters, 5);
+  assert.equal((await as(ben).get('/insights')).body.totals.liters, 5);
+  assert.equal((await as(ana).get('/alerts')).body.total, 1);
+  assert.equal((await as(ben).get('/alerts')).body.total, 0);
+});
+
+test('a user added later sees the units live, but none of the others\' data', async () => {
   const cai = await addUser('Cai');
-  assert.equal((await as(cai).get('/home')).body.current.flowRate, 30);
-  assert.equal((await as(cai).get('/alerts')).body.total, 1);
+  assert.equal((await as(cai).get('/devices')).body.items.length, 0);
+  await link(cai, main);
+  await link(cai, piezo);
+  const home = (await as(cai).get('/home')).body;
+  assert.equal(home.current.flowRate, 3);
+  assert.equal(home.usage.todayLiters, 0);
+  assert.equal((await as(cai).get('/alerts')).body.total, 0);
 });
 
 test('leak rule works across units (piezo unit + flow on the main unit)', async () => {
   const id = piezo.sensors[0].id;
+  await as(ben).post(`/devices/${piezo.id}/use`);
+  await dev(main).post('/readings', { readings: [{ sensorId: main.sensors[0].id, flowRate: 3, waterUsage: 0.1 }] });
   await db.set(C.vibrationBaselines, id, { sensorId: id, baselineValue: 20, acceptableRange: 10, status: 'active' });
   const r = await dev(piezo).post('/readings', { readings: [{ sensorId: id, vibrationLevel: 900 }] });
   assert.equal(r.body.alerts.length, 1, JSON.stringify(r.body));
   assert.ok((await as(ben).get('/home')).body.activeAlerts.some((a) => a.alertType === 'possible_leak'));
+  assert.ok(!(await as(ana).get('/home')).body.activeAlerts.some((a) => a.alertType === 'possible_leak'));
 });
 
 test('any user controls the valve; only one command waits at a time', async () => {
@@ -167,6 +207,7 @@ test('a private unit stays private, and the switch turns sharing off and on', as
   const house = await db.create(C.houses, { userId: ana.id, houseName: 'Ana Residence', address: 'Lahug, Cebu City' });
   await db.update(C.devices, piezo.id, { houseId: house.id });
   const dan = await addUser('Dan');
+  await link(dan, main);
   assert.deepEqual((await as(dan).get('/devices')).body.items.map((d) => d.deviceName), ['Main unit']);
   await saveSettings({ sharedDevicesEnabled: false });
   await applySharing(false);
@@ -177,4 +218,25 @@ test('a private unit stays private, and the switch turns sharing off and on', as
   await saveSettings({ sharedDevicesEnabled: true });
   await applySharing(true);
   assert.equal((await as(dan).get('/devices')).body.items.length, 1);
+});
+
+test('unstamped data (from a server that does not stamp the user) never moves to a new user', async () => {
+  // What an older server writes: no userId on the reading, the daily total or the alert.
+  const flow = main.sensors[0].id;
+  const before = new Date(Date.now() - 60000).toISOString();
+  await db.create(C.waterUsage, { houseId: SHARED_HOUSE_ID, sensorId: flow, date: dayKey(new Date()), source: 'device', litersUsed: 40, flowRateSum: 0, peakFlowRate: 0, readingsCount: 1, recordedAt: before }, usageDocId(SHARED_HOUSE_ID, dayKey(new Date()), 'device'));
+  await db.create(C.sensorReadings, { sensorId: flow, deviceId: main.id, houseId: SHARED_HOUSE_ID, readingType: 'flow', flowRate: 4, waterUsage: 40, recordedAt: before, source: 'device' });
+  await db.create(C.alerts, { sensorId: flow, deviceId: main.id, houseId: SHARED_HOUSE_ID, alertType: 'high_flow', severityLevel: 'warning', alertStatus: 'open', source: 'device', createdAt: before });
+
+  const eve = await addUser('Eve');
+  await link(eve, main);
+  await as(eve).post(`/devices/${main.id}/use`);
+  let home = (await as(eve).get('/home')).body;
+  assert.equal(home.usage.todayLiters, 0, 'a new user starts with fresh data');
+  assert.equal((await as(eve).get('/alerts')).body.total, 0);
+
+  // Water used after Eve took over counts for her, even when not stamped.
+  await db.create(C.sensorReadings, { sensorId: flow, deviceId: main.id, houseId: SHARED_HOUSE_ID, readingType: 'flow', flowRate: 2, waterUsage: 1.5, recordedAt: new Date(Date.now() + 1000).toISOString(), source: 'device' });
+  home = (await as(eve).get('/home')).body;
+  assert.equal(home.usage.todayLiters, 1.5);
 });

@@ -68,6 +68,10 @@ export const config = {
   // Default for the admin setting "share unassigned devices with every homeowner".
   sharedDevicesDefault: env.SHARED_DEVICES !== 'false',
 
+  // DEMO ONLY: every homeowner account sees and controls every real (non-simulated) unit,
+  // even one assigned to another homeowner. Off unless DEMO_SHARE_ALL_DEVICES=true.
+  demoShareAllDevices: env.DEMO_SHARE_ALL_DEVICES === 'true',
+
   // A device is considered connected if it reported within this window.
   deviceOnlineWindowMinutes: Number(env.DEVICE_ONLINE_WINDOW_MINUTES || 5),
 };

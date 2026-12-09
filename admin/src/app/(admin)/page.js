@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import clsx from 'clsx';
-import { ArrowRight, Bell, CalendarClock, CheckCircle2, Cpu, Droplets, Home, Megaphone, MessageSquareText, Users, WifiOff, Wrench } from 'lucide-react';
+import { ArrowRight, Bell, CalendarClock, CheckCircle2, Cpu, Droplets, Megaphone, MessageSquareText, Users, WifiOff, Wrench } from 'lucide-react';
 import { useApi } from '@/hooks/useApi';
 import { useAuth } from '@/components/layout/AuthProvider';
 import { useLive } from '@/components/layout/LiveProvider';
@@ -48,8 +48,7 @@ export default function DashboardPage() {
         <StatCard label="Active alerts" value={fmtNumber(stats.activeAlerts)} icon={Bell} accent={stats.criticalAlerts ? 'crit' : stats.activeAlerts ? 'warn' : 'ok'} hint={stats.criticalAlerts ? `${stats.criticalAlerts} critical` : 'No critical alerts'} footer={<Link href="/alerts?status=active" className="font-semibold text-ocean-700 hover:underline">Review alerts →</Link>} />
         <StatCard label="Water interruptions" value={fmtNumber(stats.waterInterruptions)} icon={Wrench} accent="navy" hint="Ongoing or scheduled" footer={<Link href="/interruptions" className="font-semibold text-ocean-700 hover:underline">Manage interruptions →</Link>} />
       </div>
-      <div className="mt-4 grid grid-cols-2 gap-4 xl:grid-cols-4">
-        <StatCard label="Households" value={fmtNumber(stats.totalHouseholds)} icon={Home} accent="aqua" footer={<Link href="/households" className="font-semibold text-ocean-700 hover:underline">View households →</Link>} />
+      <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
         <StatCard label="Devices offline" value={fmtNumber(stats.offlineDevices)} icon={WifiOff} accent={stats.offlineDevices ? 'warn' : 'ok'} hint={`${fmtNumber(stats.totalDevices - stats.connectedDevices - stats.offlineDevices)} not connected yet`} />
         <StatCard label="Published announcements" value={fmtNumber(stats.publishedAnnouncements)} icon={Megaphone} accent="navy" footer={<Link href="/announcements" className="font-semibold text-ocean-700 hover:underline">Announcements →</Link>} />
         <StatCard label="Feedback" value={fmtNumber(stats.totalFeedback)} icon={MessageSquareText} accent="ocean" hint={`${fmtNumber(stats.newFeedback)} new`} footer={<Link href="/feedback" className="font-semibold text-ocean-700 hover:underline">Review feedback →</Link>} />

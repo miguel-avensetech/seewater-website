@@ -30,12 +30,12 @@ export async function loadDailyUsage(from, to) {
   });
 }
 
-export async function usageReport({ period, from, to, houseId, houseIds }) {
+export async function usageReport({ period, from, to, houseId, houseIds, filter }) {
   const [docs, prevDocs] = await Promise.all([
     loadDailyUsage(from, to),
     loadDailyUsage(new Date(from.getTime() - (to - from) - 86400000), addDays(from, -1)),
   ]);
-  const scope = (rows) => rows.filter((r) => (!houseId || r.houseId === houseId) && (!houseIds || houseIds.has(r.houseId)));
+  const scope = (rows) => rows.filter((r) => (!houseId || r.houseId === houseId) && (!houseIds || houseIds.has(r.houseId)) && (!filter || filter(r)));
   const rows = scope(docs);
   const prevRows = scope(prevDocs);
 

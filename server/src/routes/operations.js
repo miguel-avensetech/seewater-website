@@ -112,7 +112,7 @@ notificationsRouter.get(
       .map((n) => ({ ...n, userName: userById.get(n.userId)?.fullName ?? 'Removed user', userEmail: userById.get(n.userId)?.email ?? null }));
     res.json({
       ...paginate(rows, { ...q, sort: q.sort || 'sentAt', searchFields: ['title', 'message', 'userName', 'userEmail'], allowedSorts: ['sentAt', 'notificationType'] }),
-      summary: { total: all.length, unread: all.filter((n) => !n.isRead).length, alerts: all.filter((n) => ['possible_leak', 'high_flow', 'device_offline'].includes(n.notificationType)).length },
+      summary: { total: all.length, unread: all.filter((n) => !n.isRead).length, alerts: all.filter((n) => ['possible_leak', 'high_flow', 'continuous_flow', 'device_offline'].includes(n.notificationType)).length },
       types: [...new Set(all.map((n) => n.notificationType))].sort(),
     });
   }),

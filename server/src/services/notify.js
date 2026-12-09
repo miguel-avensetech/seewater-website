@@ -33,10 +33,11 @@ export async function notifyUser(userId, { title, message, notificationType, ale
   return notification;
 }
 
-// Who follows a household: its owner, or every active app account for the shared household.
+// Who follows a household: its owner, or the linked app accounts for the shared household.
 export async function householdMembers(house) {
   if (!house) return [];
-  if (house.shared) return (await db.list(C.users, { where: [['status', '==', 'active']] })).filter((u) => u.passwordHash);
+  // Shared household: only accounts that linked one of its units with an activation code.
+  if (house.shared) return (await db.list(C.users, { where: [['status', '==', 'active']] })).filter((u) => u.passwordHash && (u.linkedDeviceIds ?? []).length);
   const owner = house.userId ? await db.get(C.users, house.userId) : null;
   return owner ? [owner] : [];
 }
@@ -55,7 +56,7 @@ async function sendPush(userId, { title, body, data }) {
   const tokens = user?.expoPushTokens ?? [];
   if (!tokens.length) return;
 
-  const urgent = ['possible_leak', 'high_flow'].includes(data.notificationType);
+  const urgent = ['possible_leak', 'vibration_anomaly', 'high_flow', 'continuous_flow'].includes(data.notificationType);
   const res = await fetch('https://exp.host/--/api/v2/push/send', {
     method: 'POST',
     headers: {

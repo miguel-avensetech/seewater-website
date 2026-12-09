@@ -42,6 +42,8 @@ router.get(
           vibrationReadingAt: d.vibrationReadingAt ?? null,
           flowRate: d.flowRate ?? null,
           flowReadingAt: d.flowReadingAt ?? null,
+          // Latest vibration anomaly (the app pops up new ones); none from before the account existed.
+          anomaly: d.anomaly && d.anomaly.at >= (req.user.createdAt ?? '') ? d.anomaly : null,
         };
       }),
     );

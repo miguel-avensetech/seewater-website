@@ -30,6 +30,8 @@ export async function interruptionsForUser(user, scope, { recentDays = 14 } = {}
 export async function deviceSnapshots(scope, settings) {
   if (!scope.devices.length) return [];
   const [sensors, valves] = await Promise.all([db.list(C.sensors), db.list(C.valves)]);
+  const activeIds = [...new Set(scope.devices.map((d) => d.activeUserId).filter(Boolean))];
+  const activeNames = new Map((await Promise.all(activeIds.map((id) => db.get(C.users, id)))).filter(Boolean).map((u) => [u.id, u.fullName]));
   return Promise.all(
     scope.devices.map(async (raw) => {
       const device = withStatus(raw);
@@ -81,6 +83,10 @@ export async function deviceSnapshots(scope, settings) {
         controllerConnected: online ? device.controllerConnected ?? null : null,
         isSimulated: Boolean(device.isSimulated),
         linkedAt: device.linkedAt ?? null,
+        // Active user: the one whose litres, history and alerts this unit records right now.
+        activeUserId: device.activeUserId ?? null,
+        activeUserName: device.activeUserId ? activeNames.get(device.activeUserId) ?? 'Another user' : null,
+        activeForMe: device.activeUserId === scope.userId,
         house: house ? { id: house.id, houseName: house.houseName, address: house.address, shared: Boolean(house.shared) } : null,
         // Readings from an offline device are not "current": report them as unavailable.
         flow: flow && {
@@ -135,10 +141,18 @@ export async function usageSummary(scope) {
   const today = startOfDay();
   const monthStart = new Date(today.getFullYear(), today.getMonth(), 1);
   const from = addDays(today, -28) < monthStart ? addDays(today, -28) : monthStart;
-  const rows = (await usageSince(dayKey(from))).filter((r) => scope.ownsHouse(r.houseId));
+  const rows = (await usageSince(dayKey(from))).filter((r) => scope.ownsRecord(r));
 
   const todayKey = dayKey(today);
-  const todayLiters = rows.filter((r) => r.date === todayKey).reduce((s, r) => s + r.litersUsed, 0);
+  let todayLiters = rows.filter((r) => r.date === todayKey).reduce((s, r) => s + r.litersUsed, 0);
+  // A user who became a unit's active user today doesn't get that unit's unstamped daily
+  // total (it includes earlier users' water): count the readings since they took over.
+  const takenOverToday = scope.devices.filter((d) => d.activeUserId === scope.userId && d.activeSince >= today.toISOString());
+  if (takenOverToday.length) {
+    const ids = new Set(takenOverToday.map((d) => d.id));
+    const own = (await recentReadings(today.toISOString())).filter((r) => ids.has(r.deviceId) && !r.userId && r.readingType === 'flow' && r.waterUsage != null && scope.ownsRecord(r));
+    todayLiters += own.reduce((s, r) => s + r.waterUsage, 0);
+  }
   const monthLiters = rows.filter((r) => r.date >= dayKey(monthStart)).reduce((s, r) => s + r.litersUsed, 0);
   const pastDays = new Map();
   for (const r of rows) if (r.date < todayKey && r.date >= dayKey(addDays(today, -28))) pastDays.set(r.date, (pastDays.get(r.date) || 0) + r.litersUsed);
@@ -169,6 +183,7 @@ export function systemStatus({ devices, openAlerts }) {
   for (const a of openAlerts) {
     if (a.alertType === 'possible_leak') raise(a.severityLevel === 'critical' ? 'critical' : 'possible_leak', 'Possible leak detected');
     if (a.alertType === 'high_flow') raise(a.severityLevel === 'critical' ? 'critical' : 'high_flow', 'Unusually high water flow');
+    if (a.alertType === 'continuous_flow') raise('high_flow', 'Water running for 30+ minutes — are you using water?');
   }
   for (const d of devices) {
     if (d.connectionStatus === 'offline') raise('offline', `${d.deviceName} is offline`);
@@ -189,11 +204,11 @@ export async function homeOverview(user, scope) {
     db.list(C.notifications, { where: [['userId', '==', user.id]] }),
     interruptionsForUser(user, scope),
   ]);
-  const openAlerts = alerts.filter((a) => scope.ownsHouse(a.houseId)).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const openAlerts = alerts.filter((a) => scope.ownsAlert(a)).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
   const since = new Date(Date.now() - 3 * 3600000).toISOString();
   const recentFlow = scope.devices.length
-    ? (await recentReadings(since)).filter((r) => scope.ownsDevice(r.deviceId) && r.readingType === 'flow')
+    ? (await recentReadings(since)).filter((r) => scope.ownsRecord(r) && r.readingType === 'flow')
     : [];
   const online = devices.filter((d) => d.connectionStatus === 'online');
   const flowValues = online.map((d) => d.flow?.flowRate).filter((v) => v != null);

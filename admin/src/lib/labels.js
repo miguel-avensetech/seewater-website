@@ -39,6 +39,7 @@ export const ALERT_STATUS = map([
 export const ALERT_TYPE = map([
   ['possible_leak', 'Possible leak', 'crit'],
   ['high_flow', 'High flow', 'warn'],
+  ['continuous_flow', 'Water running 30+ min', 'warn'],
   ['device_offline', 'Device offline', 'neutral'],
   ['sensor_fault', 'Sensor fault', 'warn'],
 ]);
@@ -117,6 +118,7 @@ export const REQUESTER = map([
 export const NOTIFICATION_KIND = map([
   ['possible_leak', 'Leak alert', 'crit'],
   ['high_flow', 'High flow', 'warn'],
+  ['continuous_flow', 'Water running', 'warn'],
   ['device_offline', 'Device offline', 'neutral'],
   ['usage_threshold', 'Daily limit', 'warn'],
   ['valve', 'Valve', 'info'],

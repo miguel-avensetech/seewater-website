@@ -8,6 +8,7 @@ import { paginate } from '../../lib/paginate.js';
 import { logDevice, logSystem, logUserManagement } from '../../services/activity.js';
 import { deviceSnapshots, homeOverview, continuousFlowMinutes, interruptionsForUser } from '../../services/homeownerViews.js';
 import { ownedScope } from '../../services/homeowners.js';
+import { answerContinuousFlow } from '../../services/ingest.js';
 import { recentDeviceLogs, recentReadings } from '../../services/recent.js';
 import { SHARED_HOUSE_ID, assignToSharedHouse } from '../../services/sharing.js';
 import { getSettings } from '../../services/settings.js';
@@ -37,7 +38,24 @@ router.get(
   }),
 );
 
-const linkLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false, message: { error: { message: 'Too many activation attempts. Please wait 15 minutes and try again.' } } });
+// "Use this device": from now on this unit records litres, history and alerts for the
+// signed-in user only. Anyone who can see the unit can take it over; the previous user
+// keeps what was recorded for them.
+router.post(
+  '/devices/:id/use',
+  asyncHandler(async (req, res) => {
+    const device = req.scope.devices.find((d) => d.id === req.params.id);
+    if (!device) throw notFound('Device');
+    if (device.activeUserId !== req.user.id) {
+      await db.update(C.devices, device.id, { activeUserId: req.user.id, activeSince: nowIso() });
+      await logDevice({ deviceId: device.id, eventType: 'active_user_changed', description: `${req.user.fullName} is now using this device`, status: 'info', source: 'system' });
+    }
+    const snapshots = await deviceSnapshots(await ownedScope(req.user.id), await getSettings());
+    res.json({ device: snapshots.find((d) => d.id === device.id) });
+  }),
+);
+
+const linkLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, skip: () => process.env.NODE_ENV === 'test', standardHeaders: true, legacyHeaders: false, message: { error: { message: 'Too many activation attempts. Please wait 15 minutes and try again.' } } });
 
 const linkSchema = z.object({
   activationCode: z.string().trim().toUpperCase().regex(/^SW-[A-Z0-9]{4}-[A-Z0-9]{4}$/, 'Codes look like SW-XXXX-XXXX'),
@@ -66,6 +84,10 @@ router.post(
       const shareable = unit && !unit.houseId && !unit.isSimulated && unit.activationStatus !== 'deactivated' && Date.parse(record.expiresAt) > Date.now();
       if (alreadyShared || shareable) {
         await assignToSharedHouse(unit);
+        const mine = req.user.linkedDeviceIds ?? [];
+        if (!mine.includes(unit.id)) await db.update(C.users, req.user.id, { linkedDeviceIds: [...mine, unit.id] });
+        // Linking doesn't take a unit over from someone using it; "Use" does that.
+        if (!unit.activeUserId) await db.update(C.devices, unit.id, { activeUserId: req.user.id, activeSince: nowIso() });
         const snapshots = await deviceSnapshots(await ownedScope(req.user.id), await getSettings());
         return res.status(201).json({ device: snapshots.find((d) => d.id === unit.id) });
       }
@@ -94,7 +116,7 @@ router.post(
       }
     }
 
-    await db.update(C.devices, device.id, { houseId: house.id, linkedUserId: req.user.id, linkedAt: nowIso() });
+    await db.update(C.devices, device.id, { houseId: house.id, linkedUserId: req.user.id, linkedAt: nowIso(), activeUserId: req.user.id, activeSince: nowIso() });
     await markCodeUsed(activationCode, 'homeowner', req.user.id);
     for (const s of await db.list(C.sensors, { where: [['deviceId', '==', device.id]] })) await db.update(C.sensors, s.id, { houseId: house.id });
     for (const v of await db.list(C.valves, { where: [['deviceId', '==', device.id]] })) await db.update(C.valves, v.id, { houseId: house.id });
@@ -122,7 +144,7 @@ router.get(
       req.scope.devices.length ? recentReadings(since) : [],
       req.scope.devices.length ? recentDeviceLogs() : [],
     ]);
-    const own = readings.filter((r) => req.scope.ownsDevice(r.deviceId));
+    const own = readings.filter((r) => req.scope.ownsRecord(r));
     const windowStart = new Date(Date.now() - minutes * 60000).toISOString();
 
     // Liters per hour for today, from flow readings.
@@ -152,7 +174,7 @@ router.get(
 
 // ── Leak detection & alerts ─────────────────────────────────────────────────
 const alertsQuery = z.object({
-  type: z.enum(['possible_leak', 'high_flow', 'device_offline']).optional(),
+  type: z.enum(['possible_leak', 'high_flow', 'continuous_flow', 'device_offline']).optional(),
   status: z.enum(['active', 'resolved']).optional(),
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(50).default(20),
@@ -171,6 +193,8 @@ const publicAlert = (a, deviceName) => ({
   createdAt: a.createdAt,
   acknowledgedAt: a.acknowledgedAt ?? null,
   resolvedAt: a.resolvedAt ?? null,
+  homeownerAnswer: a.homeownerAnswer ?? null,
+  answeredAt: a.answeredAt ?? null,
   resolutionNote: a.resolutionNote ?? null,
   source: a.source ?? 'device',
 });
@@ -180,7 +204,7 @@ router.get(
   asyncHandler(async (req, res) => {
     const q = parse(alertsQuery, req.query);
     const names = new Map(req.scope.devices.map((d) => [d.id, d.deviceName]));
-    const all = (await db.list(C.alerts, { orderBy: ['createdAt', 'desc'], limit: 2000 })).filter((a) => req.scope.ownsHouse(a.houseId));
+    const all = (await db.list(C.alerts, { orderBy: ['createdAt', 'desc'], limit: 2000 })).filter((a) => req.scope.ownsAlert(a));
     const rows = all
       .filter((a) => !q.type || a.alertType === q.type)
       .filter((a) => !q.status || (q.status === 'active' ? a.alertStatus !== 'resolved' : a.alertStatus === 'resolved'))
@@ -197,7 +221,7 @@ router.get(
   '/alerts/:id',
   asyncHandler(async (req, res) => {
     const alert = await db.get(C.alerts, req.params.id);
-    if (!alert || !req.scope.ownsHouse(alert.houseId)) throw notFound('Alert');
+    if (!alert || !req.scope.ownsAlert(alert)) throw notFound('Alert');
     const device = req.scope.devices.find((d) => d.id === alert.deviceId);
     const sensor = alert.sensorId ? await db.get(C.sensors, alert.sensorId) : null;
     const t = Date.parse(alert.createdAt);
@@ -216,7 +240,7 @@ router.post(
   '/alerts/:id/acknowledge',
   asyncHandler(async (req, res) => {
     const alert = await db.get(C.alerts, req.params.id);
-    if (!alert || !req.scope.ownsHouse(alert.houseId)) throw notFound('Alert');
+    if (!alert || !req.scope.ownsAlert(alert)) throw notFound('Alert');
     if (alert.alertStatus !== 'open') throw conflict('This alert has already been acknowledged or resolved.');
     const updated = await db.update(C.alerts, alert.id, { alertStatus: 'acknowledged', acknowledgedAt: nowIso(), acknowledgedByHomeowner: req.user.id });
     await logSystem({ category: alert.alertType === 'possible_leak' ? 'possible_leak' : alert.alertType === 'high_flow' ? 'high_flow' : 'connectivity', action: 'alert_acknowledged_by_homeowner', description: `${req.user.fullName} acknowledged a ${alert.alertType.replace('_', ' ')} alert in the mobile app`, status: 'info', deviceId: alert.deviceId, houseId: alert.houseId });
@@ -224,8 +248,22 @@ router.post(
   }),
 );
 
+// Answer to "Water has been running for 30+ minutes — are you using water?"
+router.post(
+  '/alerts/:id/respond',
+  asyncHandler(async (req, res) => {
+    const { usingWater } = parse(z.object({ usingWater: z.boolean() }), req.body);
+    const alert = await db.get(C.alerts, req.params.id);
+    if (!alert || !req.scope.ownsAlert(alert)) throw notFound('Alert');
+    if (alert.alertType !== 'continuous_flow') throw badRequest('This alert does not ask a question.');
+    if (alert.alertStatus === 'resolved') throw conflict('This question has already been answered.');
+    const { leakAlert } = await answerContinuousFlow(alert, usingWater, req.user);
+    res.json({ answered: usingWater ? 'using_water' : 'not_using_water', leakAlertId: leakAlert?.id ?? null });
+  }),
+);
+
 // ── Notifications ───────────────────────────────────────────────────────────
-const ALERT_TYPES = ['possible_leak', 'high_flow', 'device_offline', 'usage_threshold'];
+const ALERT_TYPES = ['possible_leak', 'high_flow', 'continuous_flow', 'device_offline', 'usage_threshold'];
 const notifQuery = z.object({
   filter: z.enum(['all', 'unread', 'alerts', 'system']).default('all'),
   page: z.coerce.number().int().min(1).default(1),
@@ -321,7 +359,7 @@ router.get(
     if (active && req.scope.houseIds.size) {
       const now = new Date();
       const monthStart = startOfDay(new Date(now.getFullYear(), now.getMonth(), 1));
-      const rows = (await loadDailyUsage(monthStart, now)).filter((r) => req.scope.ownsHouse(r.houseId));
+      const rows = (await loadDailyUsage(monthStart, now)).filter((r) => req.scope.ownsRecord(r));
       const liters = rows.reduce((s, r) => s + r.litersUsed, 0);
       const cubicMeters = liters / LITERS_PER_M3;
       estimate = {
@@ -357,7 +395,7 @@ router.get(
     const from = q.from ? startOfDay(new Date(`${q.from.slice(0, 10)}T00:00:00`)) : startOfDay(addDays(to, -(DEFAULT_RANGE_DAYS[q.period] - 1)));
     if (from > to) throw badRequest('Start date must be before end date.');
     if (to - from > 2 * 366 * 86400000) throw badRequest('Date range is limited to 2 years.');
-    const { houses, ...report } = await usageReport({ period: q.period, from, to, houseIds: req.scope.houseIds });
+    const { houses, ...report } = await usageReport({ period: q.period, from, to, filter: req.scope.ownsRecord });
     res.json({ ...report, hasDevice: req.scope.devices.length > 0 });
   }),
 );

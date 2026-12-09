@@ -10,7 +10,6 @@ import {
   ScrollText,
   Settings,
   Users,
-  Home,
   KeyRound,
   BellRing,
   SlidersHorizontal,
@@ -34,7 +33,6 @@ export const NAV = [
     group: 'User Management',
     items: [
       { href: '/users', label: 'Registered Users', icon: Users },
-      { href: '/households', label: 'Households', icon: Home },
       { href: '/usage', label: 'User Water Usage', icon: BarChart3 },
       { href: '/feedback', label: 'User Feedback', icon: MessageSquareText, badge: 'feedback' },
     ],

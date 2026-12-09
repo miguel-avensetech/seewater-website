@@ -10,7 +10,7 @@ import { loadLookups } from '../services/lookups.js';
 
 const router = Router();
 
-export const ALERT_TYPES = ['possible_leak', 'high_flow', 'device_offline', 'sensor_fault'];
+export const ALERT_TYPES = ['possible_leak', 'high_flow', 'continuous_flow', 'device_offline', 'sensor_fault'];
 
 const listSchema = listQuery.extend({
   type: z.enum(ALERT_TYPES).optional(),
